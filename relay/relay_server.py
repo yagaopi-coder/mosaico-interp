@@ -25,6 +25,8 @@ import threading
 import time
 import wave
 
+import numpy as np
+
 MAGIC = 0x4D
 VERSION = 1
 
@@ -104,8 +106,20 @@ class Session(threading.Thread):
         self.dst_lang = getattr(opts, "dst_lang", "en")
         self.echo_delay_s = opts.echo_delay_ms / 1000.0
         self.pace_s = opts.pace_ms / 1000.0
-        self.silence_rms = opts.silence_rms
-        self.silence_exit_rms = opts.silence_rms * getattr(opts, "silence_hysteresis", 0.55)
+        # ---- 断句：相对噪声底，而不是一个写死的绝对电平 ----------------
+        # 单靠绝对阈值站不住：麦克风离嘴一米、PGA 只有 18 dB 时，真人说话的
+        # 峰值 rms 只有 300 上下，整句有一多半音节压在 300 以下 → 句子被从中间
+        # 切掉，只送进去一小截，ASR 自然"听不准"。改成跟着环境噪声走。
+        self.rms_floor = opts.rms_floor
+        self.start_ratio = opts.start_ratio
+        self.cont_ratio = opts.cont_ratio
+        self.confirm_ratio = opts.confirm_ratio
+        self.noise = 0.0
+        self.rms_max = 0.0
+        # ---- 段内自动增益 ----
+        self.agc_enabled = not opts.no_agc
+        self.agc_target = opts.agc_target
+        self.agc_max_gain = opts.agc_max_gain
         self.silence_frames = opts.silence_frames
         self.max_segment_frames = opts.max_segment_frames
         self.min_segment_frames = getattr(opts, "min_segment_frames", 0)
@@ -207,17 +221,53 @@ class Session(threading.Thread):
                 return
 
         # echo-segment 与 interpret 共用同一套断句逻辑，区别只在 flush 之后干什么
+        level = frame_rms(payload)
+        self.track_noise(level)
+        if level > self.rms_max:
+            self.rms_max = level
         self.segment.append((seq, flags, payload))
-        # 滞回：已经在句子里时用更低的阈值判静音。单阈值会把「说一句、喘一下、
-        # 接着说完」切成两段，碎片送进 ASR 只会换回幻觉；而句首仍用高阈值，
-        # 保证环境底噪起不了句。
-        threshold = self.silence_rms if self.silent_run == 0 else self.silence_exit_rms
-        if frame_rms(payload) < threshold:
+        # 句首门槛高、句中门槛低（滞回），两个都跟着噪声底走，所以换个人、换个
+        # 距离、换个车间都不用重调参数。
+        if self.silent_run == 0:
+            threshold = max(self.rms_floor, self.noise * self.start_ratio)
+        else:
+            threshold = max(self.rms_floor * 0.55, self.noise * self.cont_ratio)
+        if level < threshold:
             self.silent_run += 1
         else:
             self.silent_run = 0
         if self.silent_run >= self.silence_frames or len(self.segment) >= self.max_segment_frames:
             self.flush_segment()
+
+    def track_noise(self, level: float) -> None:
+        """噪声底：快降慢升。
+
+        降得快，环境一安静就跟上；升得慢，一句正常说话不会被当成"环境变吵了"
+        把门槛抬高——一抬高，这句话剩下的音节就全判成静音，句子被切掉半截。
+        """
+        if self.noise <= 0.0:
+            self.noise = level
+            return
+        rate = 0.25 if level < self.noise else 0.002
+        self.noise += (level - self.noise) * rate
+
+    def auto_gain(self, pcm: bytes) -> tuple[bytes, float]:
+        """把这一句抬到 ASR 舒服的电平。
+
+        远场麦克风 + 18 dB PGA，真人说话峰值 rms 只有 300 上下（满量程的 1%），
+        这种电平送进 whisper 基本靠猜。按峰值归一到 agc_target（满量程的比例），
+        增益封顶 agc_max_gain：再往上就是把底噪一起放大成"语音"。
+        """
+        if not pcm or not self.agc_enabled:
+            return pcm, 1.0
+        a = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        peak = float(np.abs(a).max())
+        if peak < 1.0:
+            return pcm, 1.0
+        gain = min(32767.0 * self.agc_target / peak, self.agc_max_gain)
+        if gain <= 1.05:
+            return pcm, 1.0
+        return np.clip(a * gain, -32768, 32767).astype(np.int16).tobytes(), gain
 
     def flush_segment(self) -> None:
         if len(self.segment) <= self.silence_frames:
@@ -241,19 +291,33 @@ class Session(threading.Thread):
             )
             return
 
+        # 二次确认：起句门槛压得低（为了收住说话轻的人），代价是纯底噪也能起句。
+        # 这里要求这一段里至少有一帧明显高过噪声底，否则当噪声丢掉，不送 ASR。
+        confirm = max(self.rms_floor * 2.0, self.noise * self.confirm_ratio)
+        if peak < confirm:
+            print(
+                f"[{self.addr[0]}:{self.addr[1]}] drop noise segment "
+                f"{len(frames) * 0.04:.2f}s rms_peak={peak:.0f} < 确认线{confirm:.0f}",
+                flush=True,
+            )
+            return
+
         self.stats.segments += 1
         seg_id = self.stats.segments
-        pcm = b"".join(p for _, _, p in frames)
+        raw = b"".join(p for _, _, p in frames)
         # 软件 AEC 挡掉多少帧：这个数应该和播报时长同量级，长期为 0 说明闸门没生效
         muted = self.echo_dropped - self.echo_dropped_last
         self.echo_dropped_last = self.echo_dropped
+        pcm, gain = self.auto_gain(raw)
         print(
             f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id}: {len(frames)}帧 "
-            f"{len(frames) * 0.04:.2f}s rms_peak={peak:.0f} muted={muted}",
+            f"{len(frames) * 0.04:.2f}s rms_peak={peak:.0f} noise={self.noise:.0f} "
+            f"gain={gain:.1f}x muted={muted}",
             flush=True,
         )
         if self.dump_dir:
-            self.dump_segment(seg_id, pcm, peak)
+            # 落原始电平：要评的是"麦克风通路给到多少"，不是被 AGC 放大了多少
+            self.dump_segment(seg_id, raw, peak)
         self.send_event({"t": "status", "seg": seg_id, "frames": len(frames)})
         if self.interp:
             # 提交即关闸：ASR→MT→TTS 这一秒里也收帧的话，用户跟着说的下一句会和
@@ -483,7 +547,14 @@ class Session(threading.Thread):
                 break
             if now - last_report >= 1.0:
                 last_report = now
-                print(f"[{self.addr[0]}:{self.addr[1]}] {self.stats.snapshot()}", flush=True)
+                # 带上这一秒的上行最大电平和噪声底：「说话多大」和「环境多吵」
+                # 是调断句参数唯一的依据，事后从日志就能读出来。
+                level = f" rms_max={self.rms_max:.0f} noise={self.noise:.0f}"
+                self.rms_max = 0.0
+                print(
+                    f"[{self.addr[0]}:{self.addr[1]}] {self.stats.snapshot()}{level}",
+                    flush=True,
+                )
 
             if not chunk:
                 time.sleep(0.01)
@@ -510,11 +581,23 @@ def main() -> None:
     ap.add_argument("--dst-lang", default="en", help="目标语言")
     ap.add_argument("--echo-delay-ms", type=int, default=0, help="逐帧回显时人为加延迟")
     ap.add_argument("--pace-ms", type=int, default=40, help="下行每帧节拍，40=16k/40ms 实时")
-    ap.add_argument("--silence-rms", type=float, default=300.0, help="判静音的能量阈值")
-    ap.add_argument("--silence-hysteresis", type=float, default=0.55,
-                    help="句内判静音的阈值 = silence_rms × 该系数（滞回，防止停顿被切断）")
-    ap.add_argument("--silence-frames", type=int, default=8,
-                    help="连续多少静音帧算一句结束（8=320 ms，越小越快但容易切断停顿）")
+    ap.add_argument("--rms-floor", type=float, default=60.0,
+                    help="判语音的绝对下限。实测空场底噪只有 12~13、静默峰值 18，"
+                         "所以 60 就已经是很稳的底线，不用怕底噪误触发")
+    ap.add_argument("--start-ratio", type=float, default=2.5,
+                    help="起句门槛 = 噪声底 × 该系数（默认 2.5）")
+    ap.add_argument("--cont-ratio", type=float, default=1.15,
+                    help="句中门槛 = 噪声底 × 该系数（默认 1.15，比句首低即滞回）")
+    ap.add_argument("--confirm-ratio", type=float, default=4.0,
+                    help="二次确认：段内峰值要 ≥ 噪声底 × 该系数，否则当噪声丢掉")
+    ap.add_argument("--agc-target", type=float, default=0.35,
+                    help="段内自动增益的目标峰值（满量程的比例，0.35≈-9 dBFS）")
+    ap.add_argument("--agc-max-gain", type=float, default=16.0,
+                    help="自动增益上限（16≈24 dB）。再往上就是把底噪也放大成人声")
+    ap.add_argument("--no-agc", action="store_true", help="关闭段内自动增益（仅供对照）")
+    ap.add_argument("--silence-frames", type=int, default=20,
+                    help="连续多少静音帧算一句结束（20=800 ms）。短了会把长句在停顿处切断——"
+                         "中文句子中间「说一句、喘一下、接着说」很常见，必须给足")
     ap.add_argument("--min-segment-frames", type=int, default=8,
                     help="短于这个帧数的段直接丢弃（8=320 ms）。碎片送进 ASR 只会换回幻觉或空结果")
     ap.add_argument("--dump-dir", default="",
@@ -525,8 +608,8 @@ def main() -> None:
                     help="单次关麦的上限（秒）。流水线卡死时兜底解闸，避免永久收不到话")
     ap.add_argument("--no-mute", action="store_true",
                     help="关闭播报关麦（软件 AEC）。只为对照实验，正常必须开着")
-    ap.add_argument("--max-segment-frames", type=int, default=125,
-                    help="一句最长多少帧（125=5 s）。正常靠静音断句，这只是兜底上限——"
+    ap.add_argument("--max-segment-frames", type=int, default=175,
+                    help="一句最长多少帧（175=7 s）。正常靠静音断句，这只是兜底上限——"
                          "设小了会把长句从中间切掉")
     ap.add_argument(
         "--startup-tone-ms",
