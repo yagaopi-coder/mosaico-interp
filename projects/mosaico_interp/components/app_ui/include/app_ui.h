@@ -13,6 +13,9 @@ extern "C" {
 /** 字幕缓冲上限（字节，UTF-8）：与屏上一行/两行的容量对齐，不是字符数。 */
 #define APP_UI_SUB_SRC_MAX 96
 #define APP_UI_SUB_DST_MAX 160
+/** 译文行数。两行只有 84 列，一句话译出来常有 120 字符以上，会被切在半句上；
+ *  三行 42 列装得下 126 列，正好覆盖中继侧 120 字符的上限。 */
+#define APP_UI_SUB_LINES 3
 
 /** 遥测值快照：只含数值，格式化字符串由 UI 组件自己负责。 */
 typedef struct {

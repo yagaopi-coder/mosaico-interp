@@ -240,16 +240,18 @@ class Session(threading.Thread):
             self.flush_segment()
 
     def track_noise(self, level: float) -> None:
-        """噪声底：快降慢升。
+        """噪声底：慢降慢升。
 
-        降得快，环境一安静就跟上；升得慢，一句正常说话不会被当成"环境变吵了"
-        把门槛抬高——一抬高，这句话剩下的音节就全判成静音，句子被切掉半截。
+        降得比升快，环境一安静就跟上；但**不能太快**——用 0.25 时，句子里一个
+        数字静音帧就把它拽到 0，自适应等于失效。0.05 大约 2 秒收敛，够快也不塌。
+        升得极慢（0.002），一句正常说话抬不动它：一抬，这句话剩下的音节就全判成
+        静音，句子被切掉半截。
         """
         if self.noise <= 0.0:
             self.noise = level
             return
-        rate = 0.25 if level < self.noise else 0.002
-        self.noise += (level - self.noise) * rate
+        rate = 0.05 if level < self.noise else 0.002
+        self.noise = max(1.0, self.noise + (level - self.noise) * rate)
 
     def auto_gain(self, pcm: bytes) -> tuple[bytes, float]:
         """把这一句抬到 ASR 舒服的电平。

@@ -32,8 +32,7 @@ struct app_ui {
     uint32_t shown_rtt;
     char status[32];
     char zh[APP_UI_SUB_SRC_MAX];    /* 屏上现有字幕，避免重复入队重绘 */
-    char en1[APP_UI_SUB_DST_MAX];
-    char en2[APP_UI_SUB_DST_MAX];
+    char en[APP_UI_SUB_LINES][APP_UI_SUB_DST_MAX];
     esp_gsp_err_t last_error;
 };
 
@@ -148,62 +147,70 @@ static void copy_utf8(char *dst, size_t cap, const char *src, size_t len)
     dst[i] = '\0';
 }
 
-/** 把一段译文拆成两行：优先在空格处断，中文没有空格就按列硬断。
- * 屏上只有两行，所以宁可第二行省略号，也不做第三次折行。 */
-static void split_two_lines(const char *src, char *l1, size_t l1_cap, char *l2, size_t l2_cap)
+/** 把一段译文折成 APP_UI_SUB_LINES 行：优先在空格处断，中文没有空格就按列硬断。
+ * 三行 42 列约装 126 列，覆盖中继侧 120 字符的上限；真超长就交给 label 的
+ * overflow=ellipsis 收尾，不再做第四次折行。 */
+static void split_lines(const char *src, char lines[APP_UI_SUB_LINES][APP_UI_SUB_DST_MAX])
 {
-    l1[0] = '\0';
-    l2[0] = '\0';
+    for (int i = 0; i < APP_UI_SUB_LINES; i++) {
+        lines[i][0] = '\0';
+    }
     if (!src || src[0] == '\0') {
         return;
     }
 
-    size_t i = 0;
-    int cols = 0;
-    while (src[i] != '\0') {
-        const size_t n = utf8_seq(src, i);
-        const int w = cp_columns(src, i);
-        if (cols + w > APP_UI_SUB_COLUMNS) {
-            break;
-        }
-        cols += w;
-        i += n;
-    }
-
-    size_t brk = i;
-    if (src[i] != '\0') {
-        /* 往回找词边界：只认空格，且不能退得太狠（退过半个行宽就白瞎一行）。 */
-        for (size_t k = i; k > 0; k--) {
-            if (src[k - 1] == ' ') {
-                if (k - 1 > i / 2) {
-                    brk = k - 1;
-                }
+    const char *p = src;
+    for (int ln = 0; ln < APP_UI_SUB_LINES; ln++) {
+        size_t i = 0;
+        int cols = 0;
+        while (p[i] != '\0') {
+            const int w = cp_columns(p, i);
+            if (cols + w > APP_UI_SUB_COLUMNS) {
                 break;
             }
+            cols += w;
+            i += utf8_seq(p, i);
+        }
+
+        size_t brk = i;
+        if (p[i] != '\0') {
+            /* 往回找词边界：只认空格，且不能退得太狠（退过半个行宽就白瞎一行）。 */
+            for (size_t k = i; k > 0; k--) {
+                if (p[k - 1] == ' ') {
+                    if (k - 1 > i / 2) {
+                        brk = k - 1;
+                    }
+                    break;
+                }
+            }
+        }
+        while (brk > 0 && p[brk - 1] == ' ') {
+            brk--;
+        }
+        copy_utf8(lines[ln], APP_UI_SUB_DST_MAX, p, brk);
+
+        p += brk;
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p == '\0') {
+            return;
         }
     }
-    while (brk > 0 && src[brk - 1] == ' ') {
-        brk--;
-    }
-    copy_utf8(l1, l1_cap, src, brk);
-
-    const char *rest = src + brk;
-    while (*rest == ' ') {
-        rest++;
-    }
-    copy_utf8(l2, l2_cap, rest, strlen(rest));
 }
 
-/* 字幕三行：源文一行（暗），译文两行（亮）。超时或无内容就清空。 */
+/* 字幕四行：源文一行（暗），译文三行（亮）。超时或无内容就清空。 */
 static void paint_subtitle(struct app_ui *state, const app_ui_telemetry_t *t)
 {
     char zh[APP_UI_SUB_SRC_MAX] = "";
-    char en1[APP_UI_SUB_DST_MAX] = "";
-    char en2[APP_UI_SUB_DST_MAX] = "";
+    char en[APP_UI_SUB_LINES][APP_UI_SUB_DST_MAX];
+    for (int i = 0; i < APP_UI_SUB_LINES; i++) {
+        en[i][0] = '\0';
+    }
 
     if (t->sub_segments > 0 && t->sub_age_ms <= APP_UI_SUB_HOLD_MS) {
         copy_utf8(zh, sizeof(zh), t->sub_src, strlen(t->sub_src));
-        split_two_lines(t->sub_dst, en1, sizeof(en1), en2, sizeof(en2));
+        split_lines(t->sub_dst, en);
     }
 
     if (strcmp(state->zh, zh) != 0) {
@@ -211,14 +218,26 @@ static void paint_subtitle(struct app_ui *state, const app_ui_telemetry_t *t)
             snprintf(state->zh, sizeof(state->zh), "%s", zh);
         }
     }
-    if (strcmp(state->en1, en1) != 0) {
-        if (gsp_interp_sub_en1_set_text(state->ui, en1) == ESP_GSP_OK) {
-            snprintf(state->en1, sizeof(state->en1), "%s", en1);
+    for (int i = 0; i < APP_UI_SUB_LINES; i++) {
+        if (strcmp(state->en[i], en[i]) == 0) {
+            continue;
         }
-    }
-    if (strcmp(state->en2, en2) != 0) {
-        if (gsp_interp_sub_en2_set_text(state->ui, en2) == ESP_GSP_OK) {
-            snprintf(state->en2, sizeof(state->en2), "%s", en2);
+        esp_gsp_err_t rc;
+        switch (i) {
+        case 0:
+            rc = gsp_interp_sub_en1_set_text(state->ui, en[i]);
+            break;
+        case 1:
+            rc = gsp_interp_sub_en2_set_text(state->ui, en[i]);
+            break;
+        default:
+            rc = gsp_interp_sub_en3_set_text(state->ui, en[i]);
+            break;
+        }
+        if (rc == ESP_GSP_OK) {
+            /* 用 copy_utf8 而不是 snprintf：en 是二维数组，en[i] 退化后长度对编译器
+             * 不可知，%s 会触发 -Werror=format-truncation（说可能写 479 字节）。 */
+            copy_utf8(state->en[i], sizeof(state->en[i]), en[i], strlen(en[i]));
         }
     }
 }
@@ -302,8 +321,9 @@ esp_gsp_err_t app_ui_create(esp_gsp_handle_t ui, app_ui_telemetry_fn src, void *
     /* 缓存里塞一个不可能出现的值：否则"要显示的也是空串"时 strcmp 相等，
      * 首帧什么都不会写，场景里烤进去的示例文本会一直留在屏上。 */
     state->zh[0] = '\x01';
-    state->en1[0] = '\x01';
-    state->en2[0] = '\x01';
+    for (int i = 0; i < APP_UI_SUB_LINES; i++) {
+        state->en[i][0] = '\x01';
+    }
 
     /* Paint one frame before dispatch starts so the panel is never blank. */
     app_ui_telemetry_t initial = {0};
