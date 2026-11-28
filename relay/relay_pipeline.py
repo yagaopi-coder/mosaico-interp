@@ -1,0 +1,339 @@
+# -*- coding: utf-8 -*-
+"""中继侧翻译流水线：一段 PCM → ASR → 机器翻译 → TTS → 16 kHz PCM。
+
+三段都刻意留在中继（而不是设备）：
+- 设备只有一个麦克风一个喇叭，算力留给音频路径；
+- 换模型/换音色只动这一处，设备固件不用重刷；
+- 首包延迟才是交互延迟，模型可以随时换更快的。
+
+实测（168 / DGX Spark GB10，CPU）：
+    ASR  faster-whisper base int8   ~400 ms / 3.4 s 音频
+    MT   Qwen3.8-Flash-Next         ~330 ms 整句（首字 60 ms）
+    TTS  piper en_US-lessac-medium  ~70 ms / 2.9 s 语音
+所以"说完 → 听到译文"的模型侧开销约 0.8 s。
+"""
+
+import io
+import json
+import struct
+import threading
+import time
+import urllib.request
+
+import av
+from piper import PiperVoice
+
+SR = 16000
+FRAME_MS = 40
+FRAME_BYTES = SR * 2 * FRAME_MS // 1000  # 1280 B = 40 ms 单声道 s16le
+
+ASR_URL = "http://127.0.0.1:8901/asr"
+MT_URL = "http://127.0.0.1:8888/v1/chat/completions"
+MT_MODEL = "Qwen3.8-Flash-Next"
+
+VOICE_DIR = "/home/bona/relay/voices"
+VOICES = {
+    "en": "en_US-lessac-medium",
+    "zh": "zh_CN-huayan-medium",
+}
+LANG_NAME = {"zh": "Simplified Chinese", "en": "English", "ja": "Japanese"}
+
+# 领域提示词：只给中文方向用。whisper 的 initial_prompt 本质是"风格样例"，
+# 给几句同风格的话比给一串名词管用得多——实测单给名词表时"件的交期"仍会听成
+# "建的交期"，换成整句样例后连"是"被听成"试"这种毛病也住了。
+# 英文方向必须留空，否则会把英文硬拽成中文（ERP 那个容器踩过的坑）。
+ASR_PROMPT = {
+    "zh": (
+        "车间对话记录。"
+        "这个件的交期是下周五。"
+        "图纸已经发给供应商了，请确认回传的版本号。"
+        "这批活的数量不够，需要补料。"
+        "明天上午十点开会。"
+        "加工完送到检验，合格后再发货。"
+    ),
+}
+
+# 同传的口径：短句、口语、宁可直译也不要加解释。
+# 最后一句是容错：ASR 必然带同音字错误（是/试、供/工），让模型按语义纠回来，
+# 而不是照着错字硬译成荒谬的英文。
+MT_SYSTEM = (
+    "You are a professional simultaneous interpreter on a factory floor. "
+    "Translate the user's text from {src} to {dst}. "
+    "Output ONLY the translation — no quotes, no pinyin, no notes, no explanations. "
+    "Keep technical identifiers (drawing numbers, part numbers, standards, brand names) "
+    "unchanged. Write spoken, concise sentences suitable for text-to-speech. "
+    "The text comes from speech recognition and may contain homophone errors; "
+    "translate the intended meaning, never a nonsensical literal reading."
+)
+
+
+# ---------------------------------------------------------------- 工具
+
+def wrap_wav(pcm, sr=SR, channels=1, bits=16):
+    return (
+        b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 1, channels, sr,
+                      sr * channels * bits // 8, channels * bits // 8, bits)
+        + b"data" + struct.pack("<I", len(pcm))
+    ) + pcm
+
+
+def pcm_rms(pcm):
+    """16 bit 单声道 RMS，用来判静音与兜底过滤空段。"""
+    if not pcm:
+        return 0.0
+    n = len(pcm) // 2
+    if n == 0:
+        return 0.0
+    total = 0
+    for (v,) in struct.iter_unpack("<h", pcm[: n * 2]):
+        total += v * v
+    return (total / n) ** 0.5
+
+
+def split_frames(pcm):
+    """切成 40 ms 帧；末帧补零，保证每帧等长（设备按固定长度播）。"""
+    frames = []
+    for off in range(0, len(pcm), FRAME_BYTES):
+        chunk = pcm[off:off + FRAME_BYTES]
+        if len(chunk) < FRAME_BYTES:
+            chunk = chunk + b"\x00" * (FRAME_BYTES - len(chunk))
+        frames.append(chunk)
+    return frames
+
+
+def resample_to_16k(pcm, src_rate, channels=1):
+    """piper 出 22.05 kHz，设备只吃 16 kHz。"""
+    if src_rate == SR and channels == 1:
+        return pcm
+    layout = "mono" if channels == 1 else "stereo"
+    frame = av.AudioFrame(format="s16", layout=layout,
+                          samples=len(pcm) // 2 // channels)
+    frame.sample_rate = src_rate
+    frame.planes[0].update(pcm)
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=SR)
+    out = bytearray()
+    for rframe in resampler.resample(frame):
+        out.extend(bytes(rframe.planes[0]))
+    for rframe in resampler.resample(None):
+        out.extend(bytes(rframe.planes[0]))
+    return bytes(out)
+
+
+def mp3_to_pcm16k(mp3):
+    """MP3 → 16 kHz 单声道 s16。用 PyAV 自带解码器，不依赖系统 ffmpeg。"""
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=SR)
+    out = bytearray()
+    with av.open(io.BytesIO(mp3), mode="r") as container:
+        for frame in container.decode(audio=0):
+            for rframe in resampler.resample(frame):
+                out.extend(bytes(rframe.planes[0]))
+        for rframe in resampler.resample(None):
+            out.extend(bytes(rframe.planes[0]))
+    return bytes(out)
+
+
+# ---------------------------------------------------------------- ASR
+
+class AsrClient:
+    def __init__(self, url=ASR_URL):
+        self.url = url
+        # whisper 对普通话经常输出繁体（"這個間的交期"）。翻译不在乎，但屏显在乎，
+        # 所以统一转简体。t2s 是纯映射表，一句话不到 1 ms。
+        self._t2s = None
+
+    def _simplify(self, text):
+        if self._t2s is None:
+            try:
+                from opencc import OpenCC
+
+                self._t2s = OpenCC("t2s")
+            except Exception:
+                self._t2s = False
+        return self._t2s.convert(text) if self._t2s else text
+
+    def transcribe(self, pcm, lang_hint="auto", prompt=""):
+        t0 = time.monotonic()
+        boundary = "----mosaicoasr"
+        head = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\n'
+            f'{lang_hint}\r\n'
+            + (f'--{boundary}\r\nContent-Disposition: form-data; '
+               f'name="initial_prompt"\r\n\r\n{prompt}\r\n' if prompt else "")
+            + f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+              f'filename="a.wav"\r\nContent-Type: audio/wav\r\n\r\n'
+        ).encode()
+        body = head + wrap_wav(pcm) + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            self.url, data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read())
+        ms = (time.monotonic() - t0) * 1000
+        text = (data.get("text") or "").strip()
+        lang = data.get("language") or lang_hint
+        if lang == "zh" and text:
+            text = self._simplify(text)
+        return {
+            "text": text,
+            "lang": lang,
+            "duration": data.get("duration", 0.0),
+            "ms": ms,
+        }
+
+
+# ---------------------------------------------------------------- MT
+
+class Translator:
+    def __init__(self, url=MT_URL, model=MT_MODEL):
+        self.url = url
+        self.model = model
+
+    def translate(self, text, src_lang, dst_lang):
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system",
+                 "content": MT_SYSTEM.format(src=LANG_NAME.get(src_lang, src_lang),
+                                             dst=LANG_NAME.get(dst_lang, dst_lang))},
+                {"role": "user", "content": text},
+            ],
+            "temperature": 0,
+            "max_tokens": 256,
+            "stream": False,
+            # 顶层 enable_thinking 会被忽略，必须塞进 chat_template_kwargs
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        req = urllib.request.Request(
+            self.url, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read())
+        ms = (time.monotonic() - t0) * 1000
+        out = data["choices"][0]["message"]["content"].strip().strip('"').strip()
+        return {"text": out, "ms": ms}
+
+
+# ---------------------------------------------------------------- TTS
+
+class TtsEngine:
+    """TTS：英文走 piper（快、离线、可懂），中文走 edge-tts（质量好但不稳）。
+
+    piper 的中文音色 zh_CN-huayan-medium 实测不可用：把"交货日期"读成
+    "叫货日器"，回灌 ASR 就对不上。英文音色 en_US-lessac-medium 反过来很好，
+    回灌 ASR 一字不差。所以这里按语言选后端，而不是一刀切。
+    """
+
+    # 中文用哪个后端；edge 失败会自动退回 piper（离线兜底）
+    ZH_BACKEND = "edge"
+    EDGE_VOICES = {"zh": "zh-CN-XiaoxiaoNeural", "en": "en-US-AriaNeural"}
+
+    def __init__(self, voice_dir=VOICE_DIR):
+        self.voice_dir = voice_dir
+        self._voices = {}
+        self._lock = threading.Lock()
+
+    def _voice(self, lang):
+        with self._lock:
+            voice = self._voices.get(lang)
+            if voice is None:
+                name = VOICES.get(lang)
+                if not name:
+                    raise ValueError(f"no piper voice for language {lang!r}")
+                voice = PiperVoice.load(f"{self.voice_dir}/{name}.onnx")
+                self._voices[lang] = voice
+            return voice
+
+    def _piper(self, text, lang):
+        voice = self._voice(lang)
+        pcm = bytearray()
+        rate = SR
+        for chunk in voice.synthesize(text):
+            pcm.extend(chunk.audio_int16_bytes)
+            rate = chunk.sample_rate
+        return resample_to_16k(bytes(pcm), rate)
+
+    def _edge(self, text, lang):
+        import asyncio
+
+        import edge_tts
+
+        voice = self.EDGE_VOICES.get(lang, self.EDGE_VOICES["en"])
+
+        async def run():
+            buf = bytearray()
+            async for chunk in edge_tts.Communicate(text, voice).stream():
+                if chunk["type"] == "audio":
+                    buf.extend(chunk["data"])
+            return bytes(buf)
+
+        return mp3_to_pcm16k(asyncio.run(run()))
+
+    def synthesize(self, text, lang):
+        t0 = time.monotonic()
+        pcm = None
+        if lang == "zh" and self.ZH_BACKEND == "edge":
+            try:
+                pcm = self._edge(text, lang)
+            except Exception as exc:  # 断网/微软侧抖动：退回本地 piper
+                print(f"edge-tts failed ({exc!r}); falling back to piper", flush=True)
+        if pcm is None:
+            pcm = self._piper(text, lang)
+        return {"pcm": pcm, "ms": (time.monotonic() - t0) * 1000,
+                "total_ms": (time.monotonic() - t0) * 1000}
+
+
+# ---------------------------------------------------------------- 编排
+
+class Interpreter:
+    def __init__(self, src_lang="zh", dst_lang="en"):
+        if src_lang == dst_lang:
+            raise ValueError("src_lang and dst_lang must differ")
+        self.src_lang = src_lang
+        self.dst_lang = dst_lang
+        self.asr = AsrClient()
+        self.mt = Translator()
+        self.tts = TtsEngine()
+
+    def run(self, pcm, emit=None):
+        """跑完整条链，返回统计。emit(kind, payload) 用来往设备推事件。"""
+        t_start = time.monotonic()
+        asr = self.asr.transcribe(pcm, self.src_lang, ASR_PROMPT.get(self.src_lang, ""))
+        src_text = asr["text"]
+        if not src_text:
+            if emit:
+                emit("asr", {"text": "", "ms": round(asr["ms"]), "empty": True})
+            return None
+
+        src_lang = asr["lang"] if self.src_lang == "auto" else self.src_lang
+        if src_lang == self.dst_lang:
+            # 说反了方向（例如中国人说了英文）：按目标语言照样合成，只要不空转
+            dst_lang = "en" if src_lang == "zh" else "zh"
+        else:
+            dst_lang = self.dst_lang
+
+        mt = self.mt.translate(src_text, src_lang, dst_lang)
+        dst_text = mt["text"]
+        if not dst_text:
+            if emit:
+                emit("mt", {"src": src_text, "dst": "", "ms": round(mt["ms"])})
+            return None
+
+        tts = self.tts.synthesize(dst_text, dst_lang)
+        frames = split_frames(tts["pcm"])
+        total = (time.monotonic() - t_start) * 1000
+        return {
+            "src_text": src_text,
+            "dst_text": dst_text,
+            "src_lang": src_lang,
+            "dst_lang": dst_lang,
+            "frames": frames,
+            "audio_s": len(tts["pcm"]) / 2 / SR,
+            "asr_ms": asr["ms"],
+            "mt_ms": mt["ms"],
+            "tts_ms": tts["total_ms"],
+            "total_ms": total,
+        }

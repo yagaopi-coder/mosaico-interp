@@ -1,0 +1,12 @@
+# 密钥扫描白名单
+#
+# 格式：相对路径:规则名    每行一条，行尾 # 之后是说明
+# 规则名见 tools/security/scan_secrets.py 的 RULES 表。
+#
+# 纪律：
+#   - 只能逐条列文件，禁止写目录通配（如 docs/ 或 *）。
+#   - 每条必须写清“为什么这不是密钥”。
+#   - 发现真的密钥，删代码，不要加白名单。
+#
+# 示例（当前为空，说明工程是干净的）：
+# docs/samples/fake-config.json:api-key   # 文档里的占位示例，值形如 sk-xxxxxxxFAKE

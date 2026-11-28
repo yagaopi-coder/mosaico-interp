@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** 一行原文的 UTF-8 上限：屏上只放得下一行（约 21 个汉字）。 */
+#define APP_SESSION_SRC_MAX 96
+/** 译文上限：两行西文，按 384 px 宽 18 px 字号算约 84 字符。 */
+#define APP_SESSION_DST_MAX 160
+
+/** 最近一句字幕快照。空串表示这一句还没到，调用方按「无字幕」处理。 */
+typedef struct {
+    char     src[APP_SESSION_SRC_MAX]; /**< 原文（中文），UTF-8 */
+    char     dst[APP_SESSION_DST_MAX]; /**< 译文（英文），UTF-8 */
+    uint32_t age_ms;                   /**< 距到达的毫秒数，用于超时清屏 */
+    uint32_t segments;                 /**< 累计收到多少句，0 表示还没开口 */
+    bool     valid;                    /**< src/dst 是否有内容 */
+} app_session_subtitle_t;
+
+/** 不透明句柄；线程与生命周期契约见 ../README.md。 */
+typedef struct app_session *app_session_handle_t;
+
+/** 建立会话实例。*out 失败时置 NULL。 */
+esp_err_t app_session_create(app_session_handle_t *out_handle);
+
+/** 中继事件入口：签名与 app_transport_event_fn 一致，可直接注册到链路。
+ * 只认 `{"t":"mt",...}`，其余事件忽略；在链路任务里被调用，不阻塞、不分配。 */
+void app_session_on_event(void *ctx, const char *json, uint32_t bytes);
+
+/** 取最近一句字幕；没有则 valid=false 且字符串为空。可在任意任务调用。 */
+esp_err_t app_session_read_subtitle(app_session_handle_t handle, app_session_subtitle_t *out);
+
+/** 释放实例并把 *handle 置 NULL；可重复调用。调用前须先摘掉链路回调。 */
+esp_err_t app_session_destroy(app_session_handle_t *handle);
+
+#ifdef __cplusplus
+}
+#endif

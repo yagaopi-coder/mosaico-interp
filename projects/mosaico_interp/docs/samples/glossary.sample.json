@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "domain": "machine-tool",
+  "note": "脱敏样例。真实术语表不进仓库：厂名、图号、客户型号一律不得出现。",
+  "pairs": [
+    { "src": "白班", "en": "day shift", "ja": "昼勤" },
+    { "src": "节拍", "en": "cycle time", "ja": "タクトタイム" },
+    { "src": "龙门", "en": "gantry mill", "ja": "門形加工機" },
+    { "src": "进给", "en": "feed rate", "ja": "送り速度" },
+    { "src": "主轴转速", "en": "spindle speed", "ja": "主軸回転数" },
+    { "src": "装夹", "en": "fixture setup", "ja": "段取り" },
+    { "src": "对刀", "en": "tool setting", "ja": "ツールセット" },
+    { "src": "首件检验", "en": "first article inspection", "ja": "初品検査" }
+  ]
+}
