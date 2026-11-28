@@ -17,11 +17,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import queue
 import socket
 import struct
 import threading
 import time
+import wave
 
 MAGIC = 0x4D
 VERSION = 1
@@ -40,6 +42,7 @@ FLAG_DROPPED = 0x08
 HEADER = struct.Struct(">BBBBHH")  # magic, ver, type, flags, payload_len, seq
 HEADER_BYTES = HEADER.size
 MAX_PAYLOAD = 1400
+SAMPLE_RATE = 16000  # 上行固定 16 kHz 单声道 s16，40 ms = 1280 B
 
 TYPE_NAMES = {
     TYPE_AUDIO_UP: "AUDIO_UP",
@@ -102,8 +105,28 @@ class Session(threading.Thread):
         self.echo_delay_s = opts.echo_delay_ms / 1000.0
         self.pace_s = opts.pace_ms / 1000.0
         self.silence_rms = opts.silence_rms
+        self.silence_exit_rms = opts.silence_rms * getattr(opts, "silence_hysteresis", 0.55)
         self.silence_frames = opts.silence_frames
         self.max_segment_frames = opts.max_segment_frames
+        self.min_segment_frames = getattr(opts, "min_segment_frames", 0)
+        self.dump_dir = getattr(opts, "dump_dir", "") or ""
+        # ---- 软件 AEC（播报关麦）--------------------------------------
+        # 设备 caps 里是 aec:false，喇叭放出来的译文会被自己的麦克风原样录回去，
+        # 再被当成一句新的中文送去翻译——一条能够自持的回路：
+        #   播 "The weather is really nice today." → 录回来 → ASR 成「今天天气真正好」
+        #   → 翻回同一句英文 → 再播……内容会缓慢漂移，听感就是"只有第一句对，
+        #   之后说什么都在胡说"。半双工设备上关麦是唯一干净的办法。
+        self.mute_guard_s = getattr(opts, "mute_guard_ms", 350) / 1000.0
+        self.mute_max_s = getattr(opts, "mute_max_s", 20.0)
+        self.mute_enabled = not getattr(opts, "no_mute", False)
+        # 闸门由两个条件合成：手里的段还没跑完（gate_hold），或者喇叭还在响
+        # （play_until）。后者必须由发送线程在**真正把音频帧发出去**的时候刷新——
+        # 早先在 worker 入队时就解闸，可播完还差一整个句子的时长，回声漏得一干二净。
+        self.gate_hold = 0
+        self.gate_since = 0.0
+        self.play_until = 0.0
+        self.echo_dropped = 0
+        self.echo_dropped_last = 0
         self.startup_tone_ms = getattr(opts, "startup_tone_ms", 0)
         self.idle_timeout_s = getattr(opts, "idle_timeout_s", 15.0)
         # 自测字幕：不经过 ASR/MT，直接往设备推一句定稿，用来单测屏幕渲染
@@ -153,6 +176,9 @@ class Session(threading.Thread):
                 continue
             if ftype in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM) and self.pace_s:
                 time.sleep(self.pace_s)  # 按帧长节拍，避免一次灌爆设备播放队列
+            if ftype in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM):
+                # 以"真正发出去"为准刷新播报尾巴，而不是以入队为准
+                self.play_until = time.monotonic() + self.mute_guard_s
             self._send_now(ftype, seq, payload, flags)
 
     # ---- 业务回调（换 ASR/MT/TTS 时只改这里）---------------------------
@@ -165,9 +191,28 @@ class Session(threading.Thread):
         if self.mode == "silent":
             return
 
+        # 软件 AEC：播报期间丢上行帧。半句用户语音和回声粘成一段比整段丢掉更糟，
+        # 所以连缓冲里的半句一起作废，闸门解开后重新起句。
+        if self.mute_enabled:
+            now = time.monotonic()
+            if self.gate_hold and now - self.gate_since > self.mute_max_s:
+                # 流水线卡死时的兜底，否则麦克风永久关着
+                print("mute gate held too long, force release", flush=True)
+                self.gate_hold = 0
+            if self.gate_hold or now < self.play_until:
+                self.echo_dropped += 1
+                if self.segment:
+                    self.segment.clear()
+                self.silent_run = 0
+                return
+
         # echo-segment 与 interpret 共用同一套断句逻辑，区别只在 flush 之后干什么
         self.segment.append((seq, flags, payload))
-        if frame_rms(payload) < self.silence_rms:
+        # 滞回：已经在句子里时用更低的阈值判静音。单阈值会把「说一句、喘一下、
+        # 接着说完」切成两段，碎片送进 ASR 只会换回幻觉；而句首仍用高阈值，
+        # 保证环境底噪起不了句。
+        threshold = self.silence_rms if self.silent_run == 0 else self.silence_exit_rms
+        if frame_rms(payload) < threshold:
             self.silent_run += 1
         else:
             self.silent_run = 0
@@ -179,25 +224,62 @@ class Session(threading.Thread):
             self.segment.clear()  # 只有静音，不值得送去识别
             self.silent_run = 0
             return
-        self.stats.segments += 1
-        seg_id = self.stats.segments
         # 去掉尾部静音：ASR 少算一点就快一点，而且尾静音容易引出幻觉词
         keep = max(1, len(self.segment) - self.silent_run)
         frames = self.segment[:keep]
+        levels = [frame_rms(p) for _, _, p in frames]
+        peak = max(levels) if levels else 0.0
         self.segment.clear()
         self.silent_run = 0
 
+        if len(frames) < self.min_segment_frames:
+            # 太短的一段不可能识别出东西，送进去只会换来幻觉或空结果
+            print(
+                f"[{self.addr[0]}:{self.addr[1]}] skip short segment "
+                f"{len(frames)}帧 {len(frames) * 0.04:.2f}s rms_peak={peak:.0f}",
+                flush=True,
+            )
+            return
+
+        self.stats.segments += 1
+        seg_id = self.stats.segments
+        pcm = b"".join(p for _, _, p in frames)
+        # 软件 AEC 挡掉多少帧：这个数应该和播报时长同量级，长期为 0 说明闸门没生效
+        muted = self.echo_dropped - self.echo_dropped_last
+        self.echo_dropped_last = self.echo_dropped
         print(
             f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id}: {len(frames)}帧 "
-            f"{len(frames) * 0.04:.2f}s",
+            f"{len(frames) * 0.04:.2f}s rms_peak={peak:.0f} muted={muted}",
             flush=True,
         )
+        if self.dump_dir:
+            self.dump_segment(seg_id, pcm, peak)
         self.send_event({"t": "status", "seg": seg_id, "frames": len(frames)})
         if self.interp:
-            self.submit_segment(seg_id, b"".join(p for _, _, p in frames))
+            # 提交即关闸：ASR→MT→TTS 这一秒里也收帧的话，用户跟着说的下一句会和
+            # 马上要响的译文粘在一起。之后由发送线程按"最后一帧送出的时刻"续上。
+            if not self.gate_hold:
+                self.gate_since = time.monotonic()
+            self.gate_hold += 1
+            self.submit_segment(seg_id, pcm)
             return
         for seq, flags, payload in frames:
             self.send_frame(TYPE_AUDIO_DOWN_PCM, seq, payload, flags)
+
+    def dump_segment(self, seg_id: int, pcm: bytes, peak: float) -> None:
+        """把这一段的原始 PCM 落成 wav，用于离线核对「电平够不够 / 断句切在哪」。"""
+        try:
+            os.makedirs(self.dump_dir, exist_ok=True)
+            path = os.path.join(
+                self.dump_dir, f"seg{seg_id:04d}_rms{int(peak):05d}_{int(time.time())}.wav"
+            )
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(SAMPLE_RATE)
+                w.writeframes(pcm)
+        except OSError as exc:
+            print(f"dump segment #{seg_id} failed: {exc}", flush=True)
 
     def submit_segment(self, seg_id: int, pcm: bytes) -> None:
         """段落入队。满了丢最旧的：宁可漏一句，也不能让排队越拖越长。"""
@@ -221,44 +303,51 @@ class Session(threading.Thread):
                 seg_id, pcm = self.seg_q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            t0 = time.monotonic()
             try:
-                res = self.interp.run(pcm)
-            except Exception as exc:  # 一次失败不许拖垮会话
-                print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} "
-                      f"interpret failed: {exc!r}", flush=True)
-                self.send_event({"t": "error", "code": "pipeline", "seg": seg_id})
-                continue
-            if not res:
-                self.send_event({"t": "empty", "seg": seg_id})
-                continue
+                self.interpret_one(seg_id, pcm)
+            finally:
+                # 无论成功失败都必须还回去，否则一次异常就把麦克风永久关掉。
+                # 这时喇叭可能还在响，门由 play_until 继续守着。
+                self.gate_hold = max(0, self.gate_hold - 1)
 
-            # 文本事件先入队，字幕要先于声音出现。
-            # 120 字符是屏上「一行原文 + 两行译文」的容量上限；多发的部分设备也显示不了，
-            # 反而可能把事件帧撑过设备的 1 KB 缓冲。
-            self.send_event({
-                "t": "mt",
-                "seg": seg_id,
-                "src": res["src_text"][:120],
-                "dst": res["dst_text"][:120],
-                "from": res["src_lang"],
-                "to": res["dst_lang"],
-                "asr_ms": round(res["asr_ms"]),
-                "mt_ms": round(res["mt_ms"]),
-                "tts_ms": round(res["tts_ms"]),
-            })
-            for i, frame in enumerate(res["frames"]):
-                self.send_frame(TYPE_AUDIO_DOWN_PCM, i & 0xFFFF, frame)
+    def interpret_one(self, seg_id: int, pcm: bytes) -> None:
+        try:
+            res = self.interp.run(pcm)
+        except Exception as exc:  # 一次失败不许拖垮会话
+            print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} "
+                  f"interpret failed: {exc!r}", flush=True)
+            self.send_event({"t": "error", "code": "pipeline", "seg": seg_id})
+            return
+        if not res:
+            self.send_event({"t": "empty", "seg": seg_id})
+            return
 
-            print(
-                f"[{self.addr[0]}:{self.addr[1]}] seg #{seg_id} "
-                f"{res['src_text'][:40]!r} -> {res['dst_text'][:40]!r} "
-                f"asr={res['asr_ms']:.0f} mt={res['mt_ms']:.0f} "
-                f"tts={res['tts_ms']:.0f} total={res['total_ms']:.0f} ms "
-                f"audio={res['audio_s']:.2f}s",
-                flush=True,
-            )
-            self.stats.last_total_ms = res["total_ms"]
+        # 文本事件先入队，字幕要先于声音出现。
+        # 120 字符是屏上「一行原文 + 两行译文」的容量上限；多发的部分设备也显示不了，
+        # 反而可能把事件帧撑过设备的 1 KB 缓冲。
+        self.send_event({
+            "t": "mt",
+            "seg": seg_id,
+            "src": res["src_text"][:120],
+            "dst": res["dst_text"][:120],
+            "from": res["src_lang"],
+            "to": res["dst_lang"],
+            "asr_ms": round(res["asr_ms"]),
+            "mt_ms": round(res["mt_ms"]),
+            "tts_ms": round(res["tts_ms"]),
+        })
+        for i, frame in enumerate(res["frames"]):
+            self.send_frame(TYPE_AUDIO_DOWN_PCM, i & 0xFFFF, frame)
+
+        print(
+            f"[{self.addr[0]}:{self.addr[1]}] seg #{seg_id} "
+            f"{res['src_text'][:40]!r} -> {res['dst_text'][:40]!r} "
+            f"asr={res['asr_ms']:.0f} mt={res['mt_ms']:.0f} "
+            f"tts={res['tts_ms']:.0f} total={res['total_ms']:.0f} ms "
+            f"audio={res['audio_s']:.2f}s",
+            flush=True,
+        )
+        self.stats.last_total_ms = res["total_ms"]
 
     def handle_event(self, payload: bytes) -> None:
         try:
@@ -303,6 +392,8 @@ class Session(threading.Thread):
         """
         if total_ms <= 0:
             return
+        # 自测音同样会被麦克风录回来，一样要关麦
+        self.play_until = time.monotonic() + total_ms / 1000.0 + self.mute_guard_s
         rate, freq, amp, fade = 16000, 440.0, 6000, 240
         total = rate * total_ms // 1000
         frame = 640  # 40 ms @16 kHz
@@ -420,10 +511,23 @@ def main() -> None:
     ap.add_argument("--echo-delay-ms", type=int, default=0, help="逐帧回显时人为加延迟")
     ap.add_argument("--pace-ms", type=int, default=40, help="下行每帧节拍，40=16k/40ms 实时")
     ap.add_argument("--silence-rms", type=float, default=300.0, help="判静音的能量阈值")
+    ap.add_argument("--silence-hysteresis", type=float, default=0.55,
+                    help="句内判静音的阈值 = silence_rms × 该系数（滞回，防止停顿被切断）")
     ap.add_argument("--silence-frames", type=int, default=8,
                     help="连续多少静音帧算一句结束（8=320 ms，越小越快但容易切断停顿）")
-    ap.add_argument("--max-segment-frames", type=int, default=75,
-                    help="一句最长多少帧（75=3 s）。正常靠静音断句，这只是兜底上限")
+    ap.add_argument("--min-segment-frames", type=int, default=8,
+                    help="短于这个帧数的段直接丢弃（8=320 ms）。碎片送进 ASR 只会换回幻觉或空结果")
+    ap.add_argument("--dump-dir", default="",
+                    help="把每一段原始 PCM 落成 wav 到该目录，用于核对电平与断句位置")
+    ap.add_argument("--mute-guard-ms", type=int, default=350,
+                    help="播报结束后再多关麦多久（毫秒）。设备喇叭有播放队列，尾音会晚一点回来")
+    ap.add_argument("--mute-max-s", type=float, default=20.0,
+                    help="单次关麦的上限（秒）。流水线卡死时兜底解闸，避免永久收不到话")
+    ap.add_argument("--no-mute", action="store_true",
+                    help="关闭播报关麦（软件 AEC）。只为对照实验，正常必须开着")
+    ap.add_argument("--max-segment-frames", type=int, default=125,
+                    help="一句最长多少帧（125=5 s）。正常靠静音断句，这只是兜底上限——"
+                         "设小了会把长句从中间切掉")
     ap.add_argument(
         "--startup-tone-ms",
         type=int,

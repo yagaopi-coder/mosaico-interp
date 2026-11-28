@@ -21,7 +21,6 @@ import time
 import urllib.request
 
 import av
-from piper import PiperVoice
 
 SR = 16000
 FRAME_MS = 40
@@ -243,6 +242,9 @@ class TtsEngine:
                 name = VOICES.get(lang)
                 if not name:
                     raise ValueError(f"no piper voice for language {lang!r}")
+                # 延迟导入：只做 ASR/MT 的脚本（评测、单测）不该被迫装 piper
+                from piper import PiperVoice
+
                 voice = PiperVoice.load(f"{self.voice_dir}/{name}.onnx")
                 self._voices[lang] = voice
             return voice
