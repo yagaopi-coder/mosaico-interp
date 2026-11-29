@@ -157,7 +157,14 @@ class Session(threading.Thread):
         # 跟设备端 8 帧播放队列叠起来够 480 ms 的抖动余量。
         self.stream_tts = not getattr(opts, "no_stream_tts", False)
         self.stream_lead = max(0, getattr(opts, "stream_lead_frames", 4))
+        # 下行"第几句"计数：发送线程靠它判断一帧是不是这句的第一帧，
+        # 只有第一帧才允许连发垫帧（见 sender_loop 里的注释）。
+        self.down_take = 0
+        self.last_take = 0
         self.pace_late = 0
+        # 句中断供次数：流式 TTS 的块来得不均匀，喂帧中途饿过几次。
+        # 只做观测，不触发垫帧（垫帧会把设备的播放队列顶爆）。
+        self.tx_stall = 0
         self.startup_tone_ms = getattr(opts, "startup_tone_ms", 0)
         self.idle_timeout_s = getattr(opts, "idle_timeout_s", 15.0)
         # 自测字幕：不经过 ASR/MT，直接往设备推一句定稿，用来单测屏幕渲染
@@ -219,9 +226,25 @@ class Session(threading.Thread):
             audio = ftype in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM)
             if audio:
                 now = time.monotonic()
-                if now - self.last_audio_at > self.pace_gap_s:
-                    # 新的一句：重置排程，重新垫缓冲
+                gap = now - self.last_audio_at
+                # 垫帧只能发生在**一句的开头**。
+                #
+                # 原来只按"上帧已经过去 >150 ms"判换句，整段合成时没问题（一句的帧
+                # 是一次性入队的，中间不可能有缝）。改成流式 TTS 后，edge 的块会
+                # 中途断供 150 ms 以上，同一句话中间就被当成"新的一句"，于是连发
+                # 3 帧垫帧 —— 设备的播放队列直接顶爆，听感就是呲呲啦啦。
+                # 现在以"这一句的第几帧"为准：down_take 变了才垫，时间缝只校准时钟。
+                if self.down_take != self.last_take:
+                    self.last_take = self.down_take
                     self.prime_left = self.pace_prime if self.pace_s else 0
+                    next_at = 0.0
+                elif gap > max(self.pace_gap_s, 0.6):
+                    # 真正的换句（echo 模式等没走 down_take 的路径）
+                    self.prime_left = self.pace_prime if self.pace_s else 0
+                    next_at = 0.0
+                elif gap > self.pace_gap_s:
+                    # 只是中继自己饿了一下：只把时钟拉回现在，绝不补垫帧
+                    self.tx_stall += 1
                     next_at = 0.0
                 self.last_audio_at = now
                 if self.pace_s:
@@ -423,23 +446,38 @@ class Session(threading.Thread):
 
     def interpret_one(self, seg_id: int, pcm: bytes) -> None:
         sent_mt = False
+        pending_mt = None  # 字幕先攒着，跟第一帧音频绑在一起推
         out_seq = 0
         pending = []  # 流式 TTS 的垫帧：只攒开头的 stream_lead 帧
         started = False
 
+        def flush_mt() -> None:
+            """把攒着的字幕推出去。必须在第一帧音频之前入队。
+
+            事件帧和音频帧的先后顺序对设备是有意义的：字幕（on_event → UI 重绘）
+            和播放（on_audio → codec 写）同时开始，昨天的已验证状态就是这样。
+            如果字幕提前 900 ms 单独到，设备会先重绘一遍屏、再切回采集、再切播放，
+            多出几次设备侧的模态切换。少动一次就少一份杂音风险。
+            """
+            nonlocal pending_mt, sent_mt
+            if pending_mt is None:
+                return
+            self.send_event(pending_mt)
+            pending_mt = None
+            sent_mt = True
+
         def on_event(kind: str, payload: dict) -> None:
-            """流水线内部回调：MT 一出来就先把字幕推上屏，不等 TTS。"""
-            nonlocal sent_mt
+            """流水线内部回调：MT 一出来就先记下字幕，等我方第一帧音频一起推。"""
+            nonlocal pending_mt
             if kind != "mt" or not payload.get("dst"):
                 return
-            sent_mt = True
-            self.send_event({
+            pending_mt = {
                 "t": "mt", "seg": seg_id,
                 "src": payload.get("src", ""), "dst": payload.get("dst", ""),
                 "from": payload.get("from", ""), "to": payload.get("to", ""),
                 "asr_ms": payload.get("asr_ms", 0), "mt_ms": payload.get("mt_ms", 0),
                 "tts_ms": 0,
-            })
+            }
 
         def on_audio(frame: bytes) -> None:
             """流式 TTS 每出一帧就入发送队列。
@@ -450,6 +488,9 @@ class Session(threading.Thread):
             """
             nonlocal out_seq, started
             if not started:
+                if not pending:
+                    self.down_take += 1  # 这句的第一帧：发送线程据此垫缓冲
+                    flush_mt()
                 pending.append(frame)
                 if len(pending) < self.stream_lead:
                     return
@@ -475,24 +516,27 @@ class Session(threading.Thread):
             self.send_event({"t": "empty", "seg": seg_id})
             return
 
-        # 正常情况下字幕已经在 on_event 里推过了（早于 TTS）。只剩两种要补：
-        # 老版本流水线（无回调）和空段。
-        # 120 字符是屏上「一行原文 + 两行译文」的容量上限；多发的部分设备也显示不了，
-        # 反而可能把事件帧撑过设备的 1 KB 缓冲。
+        # 整段合成（--no-stream-tts）或流式一帧没出：字幕和音频一起推
         if not sent_mt:
-            self.send_event({
-                "t": "mt",
-                "seg": seg_id,
-                "src": res["src_text"][:120],
-                "dst": res["dst_text"][:120],
-                "from": res["src_lang"],
-                "to": res["dst_lang"],
-                "asr_ms": round(res["asr_ms"]),
-                "mt_ms": round(res["mt_ms"]),
-                "tts_ms": round(res["tts_ms"]),
-            })
+            if pending_mt is not None:
+                flush_mt()
+            else:
+                # 120 字符是屏上「一行原文 + 两行译文」的容量上限；多发的部分设备也
+                # 显示不了，反而可能把事件帧撑过设备的 1 KB 缓冲。
+                self.send_event({
+                    "t": "mt",
+                    "seg": seg_id,
+                    "src": res["src_text"][:120],
+                    "dst": res["dst_text"][:120],
+                    "from": res["src_lang"],
+                    "to": res["dst_lang"],
+                    "asr_ms": round(res["asr_ms"]),
+                    "mt_ms": round(res["mt_ms"]),
+                    "tts_ms": round(res["tts_ms"]),
+                })
         # 流式模式下帧已经发完，只剩没攒够垫帧的尾巴
         if res.get("frames"):
+            self.down_take += 1
             for i, frame in enumerate(res["frames"]):
                 self.send_frame(TYPE_AUDIO_DOWN_PCM, i & 0xFFFF, frame)
         for f in pending:
@@ -650,9 +694,10 @@ class Session(threading.Thread):
                 # pace_late 是这一秒里"排程已经过去还没发出去"的帧数，正常应为 0；
                 # 一旦持续 >0 说明中继自己跟不上实时，设备那边必然断流。
                 level = (f" rms_max={self.rms_max:.0f} noise={self.noise:.0f}"
-                         f" late={self.pace_late}")
+                         f" late={self.pace_late} txstall={self.tx_stall}")
                 self.rms_max = 0.0
                 self.pace_late = 0
+                self.tx_stall = 0
                 print(
                     f"[{self.addr[0]}:{self.addr[1]}] {self.stats.snapshot()}{level}",
                     flush=True,
