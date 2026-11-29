@@ -81,6 +81,23 @@ MT_SYSTEM = (
 
 # ---------------------------------------------------------------- 工具
 
+def s16_bytes(frame):
+    """取一帧 s16 PCM 的**有效**字节。
+
+    🔴 不能用 `bytes(frame.planes[0])`：PyAV 的 plane 缓冲按 64 字节对齐，
+    fltp→s16 这类转换会多给你一截填充（实测 368 样本的帧取回 416 样本的
+    字节，832 而不是 736），填充里是上一块缓冲的残留。
+
+    这个 bug 的后果不是"差几个样本"：拼进下行音频后
+      - 每 23 ms 就夹进 2.9 ms 噪声 → 听感是持续的沙沙/嗡嗡；
+      - 整段被拉长 24%（3.624 s → 4.482 s）→ 语速拖慢、音调下坠。
+    2026-11-29 定位：中文（edge→MP3）明显，英文（piper 直接 s16）几乎看不出来，
+    所以之前一直以为是"中文音色不行"。
+    """
+    need = frame.samples * frame.layout.nb_channels * 2
+    return bytes(frame.planes[0])[:need]
+
+
 def wrap_wav(pcm, sr=SR, channels=1, bits=16):
     return (
         b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
@@ -126,9 +143,9 @@ def resample_to_16k(pcm, src_rate, channels=1):
     resampler = av.AudioResampler(format="s16", layout="mono", rate=SR)
     out = bytearray()
     for rframe in resampler.resample(frame):
-        out.extend(bytes(rframe.planes[0]))
+        out.extend(s16_bytes(rframe))
     for rframe in resampler.resample(None):
-        out.extend(bytes(rframe.planes[0]))
+        out.extend(s16_bytes(rframe))
     return bytes(out)
 
 
@@ -139,9 +156,9 @@ def mp3_to_pcm16k(mp3):
     with av.open(io.BytesIO(mp3), mode="r") as container:
         for frame in container.decode(audio=0):
             for rframe in resampler.resample(frame):
-                out.extend(bytes(rframe.planes[0]))
+                out.extend(s16_bytes(rframe))
         for rframe in resampler.resample(None):
-            out.extend(bytes(rframe.planes[0]))
+            out.extend(s16_bytes(rframe))
     return bytes(out)
 
 
@@ -330,12 +347,12 @@ class TtsEngine:
             frame.sample_rate = chunk.sample_rate
             frame.planes[0].update(raw)
             for rframe in resampler.resample(frame):
-                out = bytes(rframe.planes[0])
+                out = s16_bytes(rframe)
                 if out:
                     yield out
         if resampler is not None:
             for rframe in resampler.resample(None):
-                out = bytes(rframe.planes[0])
+                out = s16_bytes(rframe)
                 if out:
                     yield out
 
@@ -395,11 +412,11 @@ class TtsEngine:
             for packet in codec.parse(item):
                 for frame in codec.decode(packet):
                     for rframe in resampler.resample(frame):
-                        out = bytes(rframe.planes[0])
+                        out = s16_bytes(rframe)
                         if out:
                             yield out
         for rframe in resampler.resample(None):
-            out = bytes(rframe.planes[0])
+            out = s16_bytes(rframe)
             if out:
                 yield out
 
