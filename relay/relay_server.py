@@ -150,6 +150,13 @@ class Session(threading.Thread):
         self.pace_gap_s = getattr(opts, "pace_gap_ms", 150) / 1000.0
         self.prime_left = 0
         self.last_audio_at = 0.0
+        # ---- 流式 TTS --------------------------------------------------
+        # 中文 edge 的固定成本 1.1~1.5 s 是握手，不是合成，等它整段合成完再发，
+        # 首声永远在 1.4 s 之后。改成边合成边发，首帧 785 ms 就能出来。
+        # 代价是帧到得不均匀，所以每句先攒 stream_lead 帧再交给发送队列，
+        # 跟设备端 8 帧播放队列叠起来够 480 ms 的抖动余量。
+        self.stream_tts = not getattr(opts, "no_stream_tts", False)
+        self.stream_lead = max(0, getattr(opts, "stream_lead_frames", 4))
         self.pace_late = 0
         self.startup_tone_ms = getattr(opts, "startup_tone_ms", 0)
         self.idle_timeout_s = getattr(opts, "idle_timeout_s", 15.0)
@@ -416,6 +423,9 @@ class Session(threading.Thread):
 
     def interpret_one(self, seg_id: int, pcm: bytes) -> None:
         sent_mt = False
+        out_seq = 0
+        pending = []  # 流式 TTS 的垫帧：只攒开头的 stream_lead 帧
+        started = False
 
         def on_event(kind: str, payload: dict) -> None:
             """流水线内部回调：MT 一出来就先把字幕推上屏，不等 TTS。"""
@@ -431,8 +441,31 @@ class Session(threading.Thread):
                 "tts_ms": 0,
             })
 
+        def on_audio(frame: bytes) -> None:
+            """流式 TTS 每出一帧就入发送队列。
+
+            只有**每句开头**要垫：edge 的块来得不均匀，先把 stream_lead 帧
+            攒齐一次交给发送队列，加上设备端 8 帧播放队列就有 ~480 ms 余量。
+            垫过之后必须停止攒（否则会变成每 5 帧攒一批，白加 160 ms 延迟）。
+            """
+            nonlocal out_seq, started
+            if not started:
+                pending.append(frame)
+                if len(pending) < self.stream_lead:
+                    return
+                for f in pending:
+                    self.send_frame(TYPE_AUDIO_DOWN_PCM, out_seq & 0xFFFF, f)
+                    out_seq += 1
+                pending.clear()
+                started = True
+                return
+            self.send_frame(TYPE_AUDIO_DOWN_PCM, out_seq & 0xFFFF, frame)
+            out_seq += 1
+
+        stream = self.stream_tts and getattr(self.interp, "tts", None) is not None
         try:
-            res = self.interp.run(pcm, emit=on_event)
+            res = self.interp.run(pcm, emit=on_event,
+                                  on_audio=on_audio if stream else None)
         except Exception as exc:  # 一次失败不许拖垮会话
             print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} "
                   f"interpret failed: {exc!r}", flush=True)
@@ -458,16 +491,22 @@ class Session(threading.Thread):
                 "mt_ms": round(res["mt_ms"]),
                 "tts_ms": round(res["tts_ms"]),
             })
-        for i, frame in enumerate(res["frames"]):
-            self.send_frame(TYPE_AUDIO_DOWN_PCM, i & 0xFFFF, frame)
+        # 流式模式下帧已经发完，只剩没攒够垫帧的尾巴
+        if res.get("frames"):
+            for i, frame in enumerate(res["frames"]):
+                self.send_frame(TYPE_AUDIO_DOWN_PCM, i & 0xFFFF, frame)
+        for f in pending:
+            self.send_frame(TYPE_AUDIO_DOWN_PCM, out_seq & 0xFFFF, f)
+            out_seq += 1
+        pending.clear()
 
         print(
             f"[{self.addr[0]}:{self.addr[1]}] seg #{seg_id} "
             f"{res['src_lang']}->{res['dst_lang']}{'*' if res.get('switched') else ''} "
             f"{res['src_text'][:40]!r} -> {res['dst_text'][:40]!r} "
             f"asr={res['asr_ms']:.0f} mt={res['mt_ms']:.0f} "
-            f"tts={res['tts_ms']:.0f} total={res['total_ms']:.0f} ms "
-            f"audio={res['audio_s']:.2f}s",
+            f"tts={res['tts_ms']:.0f} first={res.get('first_audio_ms', 0):.0f} "
+            f"total={res['total_ms']:.0f} ms audio={res['audio_s']:.2f}s",
             flush=True,
         )
         self.stats.last_total_ms = res["total_ms"]
@@ -650,6 +689,11 @@ def main() -> None:
                          "设备队列 8 帧，留足余量不至于溢出丢帧）")
     ap.add_argument("--pace-gap-ms", type=int, default=150,
                     help="相邻音频帧间隔超过该值就认为换了一句（默认 150ms）")
+    ap.add_argument("--no-stream-tts", action="store_true",
+                    help="关闭流式 TTS（退回整段合成再发，仅供 A/B 对照）")
+    ap.add_argument("--stream-lead-frames", type=int, default=4,
+                    help="流式 TTS 每句先攒几帧再交给发送队列（默认 4 帧=160ms，"
+                         "跟设备 8 帧播放队列叠起来够 480ms 抖动余量）")
     ap.add_argument("--rms-floor", type=float, default=60.0,
                     help="判语音的绝对下限。实测空场底噪只有 12~13、静默峰值 18，"
                          "所以 60 就已经是很稳的底线，不用怕底噪误触发")
