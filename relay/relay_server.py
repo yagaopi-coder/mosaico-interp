@@ -141,6 +141,8 @@ class Session(threading.Thread):
         self.play_until = 0.0
         self.echo_dropped = 0
         self.echo_dropped_last = 0
+        # 闸门合上时从缓冲里抢回来上交的段数（见 handle_audio 里的 salvaged）
+        self.salvaged = 0
         # ---- 下行喂帧节拍 ----------------------------------------------
         # 设备按 16 kHz 恒速消费，播放队列只有几帧（160→320 ms）的抖动余量。
         # 每句开头先连发 pace_prime 帧把队列垫起来，之后按绝对时钟排程——
@@ -157,6 +159,10 @@ class Session(threading.Thread):
         # 跟设备端 8 帧播放队列叠起来够 480 ms 的抖动余量。
         self.stream_tts = not getattr(opts, "no_stream_tts", False)
         self.stream_lead = max(0, getattr(opts, "stream_lead_frames", 4))
+        # 字幕一译完就推（默认）：感知延迟 3.5 s → 2.6 s
+        self.eager_subtitle = not getattr(opts, "no_eager_subtitle", False)
+        # 提交即关麦（默认关）：开着会把用户"接着说"的那半句整段丢掉
+        self.submit_mute = getattr(opts, "submit_mute", False)
         # 下行"第几句"计数：发送线程靠它判断一帧是不是这句的第一帧，
         # 只有第一帧才允许连发垫帧（见 sender_loop 里的注释）。
         self.down_take = 0
@@ -273,8 +279,7 @@ class Session(threading.Thread):
         if self.mode == "silent":
             return
 
-        # 软件 AEC：播报期间丢上行帧。半句用户语音和回声粘成一段比整段丢掉更糟，
-        # 所以连缓冲里的半句一起作废，闸门解开后重新起句。
+        # 软件 AEC：播报期间丢上行帧。
         if self.mute_enabled:
             now = time.monotonic()
             if self.gate_hold and now - self.gate_since > self.mute_max_s:
@@ -283,7 +288,26 @@ class Session(threading.Thread):
                 self.gate_hold = 0
             if self.gate_hold or now < self.play_until:
                 self.echo_dropped += 1
-                if self.segment:
+                # 缓冲里那半句要抢回来。
+                #
+                # 这里原来是一律 `self.segment.clear()`，理由是"半句用户语音和回声
+                # 粘成一段比整段丢掉更糟"。在"提交即关麦"的老流程里这说得通：闸门
+                # 一提交就合上，缓冲里剩的只可能是播报尾巴的回声。
+                #
+                # 但闸门现在的合上时刻是**播报第一帧真的发出去**（submit_mute 默认
+                # 关），在那之前麦克风是开的，缓冲里攒的是用户紧接着说的那半句真话。
+                # 一律 clear 等于把「提交即关麦」丢的话原封不动又丢了一遍，只是晚
+                # 2.5 s——症状一模一样：长句只译出前半句。
+                #
+                # 这些帧是在播报开始**之前**录的，物理上不可能有回声，所以放心上交。
+                salvaged = 0
+                if len(self.segment) >= self.min_segment_frames and self._has_speech(self.segment):
+                    salvaged = len(self.segment)
+                    self.flush_segment()
+                    self.salvaged += 1
+                    print(f"gate closing, salvaged {salvaged} frames "
+                          f"({salvaged * 0.04:.2f}s) as a new segment", flush=True)
+                else:
                     self.segment.clear()
                 self.silent_run = 0
                 return
@@ -306,6 +330,22 @@ class Session(threading.Thread):
             self.silent_run = 0
         if self.silent_run >= self.silence_frames or len(self.segment) >= self.max_segment_frames:
             self.flush_segment()
+
+    def _has_speech(self, frames) -> bool:
+        """缓冲里这一小段到底是人话还是房间底噪。
+
+        闸门合上时要用它决定"抢回来上交"还是"照旧丢掉"。判据跟断句共用同一套
+        自适应门槛（噪声底 × cont_ratio，且有绝对下限），所以换个人、换个距离、
+        换个车间都不用重调参数。
+
+        这里故意只问"有没有一帧明显超过门槛"，不要求整段都超：真人说话的
+        峰值 rms 只有 300 上下（满量程 1%），音节之间会掉到门槛以下。
+        """
+        thresh = max(self.rms_floor, self.noise * self.cont_ratio)
+        for _, _, p in frames:
+            if frame_rms(p) >= thresh:
+                return True
+        return False
 
     def track_noise(self, level: float) -> None:
         """噪声底：慢降慢升。
@@ -390,11 +430,19 @@ class Session(threading.Thread):
             self.dump_segment(seg_id, raw, peak)
         self.send_event({"t": "status", "seg": seg_id, "frames": len(frames)})
         if self.interp:
-            # 提交即关闸：ASR→MT→TTS 这一秒里也收帧的话，用户跟着说的下一句会和
-            # 马上要响的译文粘在一起。之后由发送线程按"最后一帧送出的时刻"续上。
-            if not self.gate_hold:
-                self.gate_since = time.monotonic()
-            self.gate_hold += 1
+            # 闸门只在**真的开始播报**时关（发送线程发第一帧时刷新 play_until），
+            # 不在提交时就关。
+            #
+            # 2026-11-29 改：原来这里 `gate_hold += 1`，等于一句话交出去就立刻关麦。
+            # 可是 ASR→MT→TTS 还要跑 2.5 s，用户在这 2.5 s 里接着说的话全被丢掉。
+            # 现场症状就是"长句只译出前半句、后半句凭空消失"——日志里能看到
+            # `muted=59~61`，那 2.4 s 的语音就是这么没的。
+            # 现在提交后麦克风继续收，用户的续句会自然成为下一段排队；
+            # 等这一段真的开始响，play_until 才关麦，回声问题不会复现。
+            if getattr(self, "submit_mute", False):
+                if not self.gate_hold:
+                    self.gate_since = time.monotonic()
+                self.gate_hold += 1
             self.submit_segment(seg_id, pcm)
             return
         for seq, flags, payload in frames:
@@ -442,7 +490,8 @@ class Session(threading.Thread):
             finally:
                 # 无论成功失败都必须还回去，否则一次异常就把麦克风永久关掉。
                 # 这时喇叭可能还在响，门由 play_until 继续守着。
-                self.gate_hold = max(0, self.gate_hold - 1)
+                if self.submit_mute:
+                    self.gate_hold = max(0, self.gate_hold - 1)
 
     def interpret_one(self, seg_id: int, pcm: bytes) -> None:
         sent_mt = False
@@ -452,12 +501,13 @@ class Session(threading.Thread):
         started = False
 
         def flush_mt() -> None:
-            """把攒着的字幕推出去。必须在第一帧音频之前入队。
+            """把攒着的字幕推出去。
 
-            事件帧和音频帧的先后顺序对设备是有意义的：字幕（on_event → UI 重绘）
-            和播放（on_audio → codec 写）同时开始，昨天的已验证状态就是这样。
-            如果字幕提前 900 ms 单独到，设备会先重绘一遍屏、再切回采集、再切播放，
-            多出几次设备侧的模态切换。少动一次就少一份杂音风险。
+            2026-11-29 起默认**一译完就推**（eager）：MT 比 TTS 快 700~900 ms，
+            先让老板看到字、再听到声，感知延迟直接从 3.5 s 掉到 2.6 s。
+            当时怀疑"字幕早到会引起设备杂音"，事后证明杂音是 PyAV 的 plane
+            对齐填充（见 s16_bytes），与事件顺序无关，所以放开。
+            真出问题可以用 --no-eager-subtitle 退回"字幕跟首帧音频同批入队"。
             """
             nonlocal pending_mt, sent_mt
             if pending_mt is None:
@@ -467,7 +517,7 @@ class Session(threading.Thread):
             sent_mt = True
 
         def on_event(kind: str, payload: dict) -> None:
-            """流水线内部回调：MT 一出来就先记下字幕，等我方第一帧音频一起推。"""
+            """流水线内部回调：MT 一出来就把字幕推上屏，不等 TTS 合成。"""
             nonlocal pending_mt
             if kind != "mt" or not payload.get("dst"):
                 return
@@ -478,6 +528,8 @@ class Session(threading.Thread):
                 "asr_ms": payload.get("asr_ms", 0), "mt_ms": payload.get("mt_ms", 0),
                 "tts_ms": 0,
             }
+            if self.eager_subtitle:
+                flush_mt()
 
         def on_audio(frame: bytes) -> None:
             """流式 TTS 每出一帧就入发送队列。
@@ -753,6 +805,11 @@ def main() -> None:
     ap.add_argument("--agc-max-gain", type=float, default=16.0,
                     help="自动增益上限（16≈24 dB）。再往上就是把底噪也放大成人声")
     ap.add_argument("--no-agc", action="store_true", help="关闭段内自动增益（仅供对照）")
+    ap.add_argument("--no-eager-subtitle", action="store_true",
+                    help="关掉「译完即上屏」，退回字幕跟首帧音频同批推（仅排查用）")
+    ap.add_argument("--submit-mute", action="store_true",
+                    help="段一提交就关麦（旧行为）。默认不关——ASR/MT/TTS 那 2.5 s 里"
+                         "用户接着说的一半话会被整段丢掉，现场症状是长句只译出前半句")
     ap.add_argument("--silence-frames", type=int, default=20,
                     help="连续多少静音帧算一句结束（20=800 ms）。短了会把长句在停顿处切断——"
                          "中文句子中间「说一句、喘一下、接着说」很常见，必须给足")
