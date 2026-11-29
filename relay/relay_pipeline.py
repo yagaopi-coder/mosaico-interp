@@ -163,7 +163,11 @@ class AsrClient:
                 self._t2s = False
         return self._t2s.convert(text) if self._t2s else text
 
-    def transcribe(self, pcm, lang_hint="auto", prompt=""):
+    def transcribe(self, pcm, lang_hint="auto", prompt="", hint="", prompt_lang="zh"):
+        """lang_hint='auto' 时由服务端先用 tiny 判语言，再用 small 显式转写。
+
+        hint 只在判定置信度太低（极短句/噪声）时兜底，一般填上一句的语言。
+        """
         t0 = time.monotonic()
         boundary = "----mosaicoasr"
         head = (
@@ -171,6 +175,10 @@ class AsrClient:
             f'{lang_hint}\r\n'
             + (f'--{boundary}\r\nContent-Disposition: form-data; '
                f'name="initial_prompt"\r\n\r\n{prompt}\r\n' if prompt else "")
+            + f'--{boundary}\r\nContent-Disposition: form-data; '
+              f'name="prompt_lang"\r\n\r\n{prompt_lang}\r\n'
+            + (f'--{boundary}\r\nContent-Disposition: form-data; '
+               f'name="hint"\r\n\r\n{hint}\r\n' if hint else "")
             + f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
               f'filename="a.wav"\r\nContent-Type: audio/wav\r\n\r\n'
         ).encode()
@@ -189,6 +197,9 @@ class AsrClient:
         return {
             "text": text,
             "lang": lang,
+            "detected": data.get("detected", ""),
+            "prob": data.get("prob", 1.0),
+            "detect_ms": data.get("detect_ms", 0.0),
             "duration": data.get("duration", 0.0),
             "ms": ms,
         }
@@ -303,11 +314,28 @@ class TtsEngine:
 # ---------------------------------------------------------------- 编排
 
 class Interpreter:
+    """一段 PCM 进来，译文 PCM 出去。
+
+    src_lang 三种取值：
+      "zh" / "en"  单向硬定，ASR 不做判定（最快，1103 ms）
+      "auto"       双向同传：说中文译英文、说英文译中文，自动切（每句多花约
+                   200 ms 做 tiny 语言判定）
+
+    auto 模式下绝不能只靠"粘性语言"省这 200 ms：英文音频一旦被按 zh 转写，
+    实测 10.3 s 才出来，而且是乱码。判定是硬约束，宁可慢 0.2 s。
+    """
+
+    # 双向模式下的方向表；表里没有的语言落到 self.dst_lang
+    PAIR = {"zh": "en", "en": "zh", "ja": "zh"}
+
     def __init__(self, src_lang="zh", dst_lang="en"):
-        if src_lang == dst_lang:
+        if src_lang != "auto" and src_lang == dst_lang:
             raise ValueError("src_lang and dst_lang must differ")
         self.src_lang = src_lang
         self.dst_lang = dst_lang
+        self.dual = src_lang == "auto"
+        # 上一句的语言：只在判定置信度低时做兜底，不做主判据
+        self.last_lang = "zh" if self.dual else src_lang
         self.asr = AsrClient()
         self.mt = Translator()
         self.tts = TtsEngine()
@@ -315,19 +343,43 @@ class Interpreter:
     def run(self, pcm, emit=None):
         """跑完整条链，返回统计。emit(kind, payload) 用来往设备推事件。"""
         t_start = time.monotonic()
-        asr = self.asr.transcribe(pcm, self.src_lang, ASR_PROMPT.get(self.src_lang, ""))
+        if self.dual:
+            # 双向模式一律挂中文车间提示词：实测挂上后英文音频仍判为 en、
+            # 文本一字不差，而中文句能纠回"这批件""螺纹孔""返工"。
+            # 服务端看到判定语言不是 zh 会自动丢掉提示词，双保险。
+            asr = self.asr.transcribe(pcm, "auto", ASR_PROMPT.get("zh", ""),
+                                      hint=self.last_lang, prompt_lang="zh")
+        else:
+            asr = self.asr.transcribe(pcm, self.src_lang,
+                                      ASR_PROMPT.get(self.src_lang, ""))
         src_text = asr["text"]
         if not src_text:
             if emit:
                 emit("asr", {"text": "", "ms": round(asr["ms"]), "empty": True})
             return None
 
-        src_lang = asr["lang"] if self.src_lang == "auto" else self.src_lang
-        if src_lang == self.dst_lang:
-            # 说反了方向（例如中国人说了英文）：按目标语言照样合成，只要不空转
+        src_lang = self.src_lang if not self.dual else (asr["lang"] or self.last_lang)
+        if src_lang == "auto":  # 服务端没判出来（老版本/判定模型缺失）
+            src_lang = self.last_lang
+
+        switched = False
+        if self.dual:
+            if src_lang != self.last_lang:
+                switched = True
+                print(f"lang switch: {self.last_lang} -> {src_lang} "
+                      f"(p={asr.get('prob', 0):.2f}, detect={asr.get('detect_ms', 0):.0f} ms)",
+                      flush=True)
+            self.last_lang = src_lang
+            dst_lang = self.PAIR.get(src_lang, self.dst_lang)
+        elif src_lang == self.dst_lang:
+            # 单向模式下说反了方向（例如中国人说了英文）：按目标语言照样合成，只要不空转
             dst_lang = "en" if src_lang == "zh" else "zh"
         else:
             dst_lang = self.dst_lang
+
+        if emit:
+            emit("asr", {"text": src_text[:120], "ms": round(asr["ms"]),
+                         "lang": src_lang, "switched": switched})
 
         mt = self.mt.translate(src_text, src_lang, dst_lang)
         dst_text = mt["text"]
@@ -335,6 +387,16 @@ class Interpreter:
             if emit:
                 emit("mt", {"src": src_text, "dst": "", "ms": round(mt["ms"])})
             return None
+
+        # 字幕在 TTS 之前就推出去：TTS 是整条链里最慢的一段（中文 edge 1.3 s
+        # 的固定成本），等它合成完才上屏，用户会觉得"半天没反应"。
+        # 先出字再出声，观感差别很大。
+        if emit:
+            emit("mt", {
+                "src": src_text[:120], "dst": dst_text[:120],
+                "from": src_lang, "to": dst_lang,
+                "asr_ms": round(asr["ms"]), "mt_ms": round(mt["ms"]),
+            })
 
         tts = self.tts.synthesize(dst_text, dst_lang)
         frames = split_frames(tts["pcm"])
@@ -347,6 +409,9 @@ class Interpreter:
             "frames": frames,
             "audio_s": len(tts["pcm"]) / 2 / SR,
             "asr_ms": asr["ms"],
+            "detect_ms": asr.get("detect_ms", 0.0),
+            "lang_prob": asr.get("prob", 1.0),
+            "switched": switched,
             "mt_ms": mt["ms"],
             "tts_ms": tts["total_ms"],
             "total_ms": total,

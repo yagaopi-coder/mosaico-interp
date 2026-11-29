@@ -415,8 +415,24 @@ class Session(threading.Thread):
                 self.gate_hold = max(0, self.gate_hold - 1)
 
     def interpret_one(self, seg_id: int, pcm: bytes) -> None:
+        sent_mt = False
+
+        def on_event(kind: str, payload: dict) -> None:
+            """流水线内部回调：MT 一出来就先把字幕推上屏，不等 TTS。"""
+            nonlocal sent_mt
+            if kind != "mt" or not payload.get("dst"):
+                return
+            sent_mt = True
+            self.send_event({
+                "t": "mt", "seg": seg_id,
+                "src": payload.get("src", ""), "dst": payload.get("dst", ""),
+                "from": payload.get("from", ""), "to": payload.get("to", ""),
+                "asr_ms": payload.get("asr_ms", 0), "mt_ms": payload.get("mt_ms", 0),
+                "tts_ms": 0,
+            })
+
         try:
-            res = self.interp.run(pcm)
+            res = self.interp.run(pcm, emit=on_event)
         except Exception as exc:  # 一次失败不许拖垮会话
             print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} "
                   f"interpret failed: {exc!r}", flush=True)
@@ -426,25 +442,28 @@ class Session(threading.Thread):
             self.send_event({"t": "empty", "seg": seg_id})
             return
 
-        # 文本事件先入队，字幕要先于声音出现。
+        # 正常情况下字幕已经在 on_event 里推过了（早于 TTS）。只剩两种要补：
+        # 老版本流水线（无回调）和空段。
         # 120 字符是屏上「一行原文 + 两行译文」的容量上限；多发的部分设备也显示不了，
         # 反而可能把事件帧撑过设备的 1 KB 缓冲。
-        self.send_event({
-            "t": "mt",
-            "seg": seg_id,
-            "src": res["src_text"][:120],
-            "dst": res["dst_text"][:120],
-            "from": res["src_lang"],
-            "to": res["dst_lang"],
-            "asr_ms": round(res["asr_ms"]),
-            "mt_ms": round(res["mt_ms"]),
-            "tts_ms": round(res["tts_ms"]),
-        })
+        if not sent_mt:
+            self.send_event({
+                "t": "mt",
+                "seg": seg_id,
+                "src": res["src_text"][:120],
+                "dst": res["dst_text"][:120],
+                "from": res["src_lang"],
+                "to": res["dst_lang"],
+                "asr_ms": round(res["asr_ms"]),
+                "mt_ms": round(res["mt_ms"]),
+                "tts_ms": round(res["tts_ms"]),
+            })
         for i, frame in enumerate(res["frames"]):
             self.send_frame(TYPE_AUDIO_DOWN_PCM, i & 0xFFFF, frame)
 
         print(
             f"[{self.addr[0]}:{self.addr[1]}] seg #{seg_id} "
+            f"{res['src_lang']}->{res['dst_lang']}{'*' if res.get('switched') else ''} "
             f"{res['src_text'][:40]!r} -> {res['dst_text'][:40]!r} "
             f"asr={res['asr_ms']:.0f} mt={res['mt_ms']:.0f} "
             f"tts={res['tts_ms']:.0f} total={res['total_ms']:.0f} ms "
@@ -621,7 +640,8 @@ def main() -> None:
         default="interpret",
         help="interpret=翻译（默认）；echo=逐帧回显只测链路；echo-segment=按句回放",
     )
-    ap.add_argument("--src-lang", default="zh", help="源语言（auto=交给 ASR 判断）")
+    ap.add_argument("--src-lang", default="auto",
+                    help="源语言（auto=中英双向自动识别切换，默认）")
     ap.add_argument("--dst-lang", default="en", help="目标语言")
     ap.add_argument("--echo-delay-ms", type=int, default=0, help="逐帧回显时人为加延迟")
     ap.add_argument("--pace-ms", type=int, default=40, help="下行每帧节拍，40=16k/40ms 实时")
