@@ -38,6 +38,16 @@ from faster_whisper import WhisperModel
 MODEL_SIZE = os.environ.get("ASR_MODEL", "small")
 DETECT_MODEL = os.environ.get("ASR_DETECT_MODEL", "tiny")
 DETECT_MIN = float(os.environ.get("ASR_DETECT_MIN", "0.5"))
+# 解码线程数。实测（7 s 中文、int8、beam_size=1）：
+#   默认(0) 1447 ms / 4 线程 1271 ms / 8 线程 1251 ms / 12 线程 2507 ms
+# 12 反而崩一半——同机还在跑 TensorFold 和旧 ASR 容器，线程开满就互相抢。
+# 所以封顶 8，不是越多越好。
+CPU_THREADS = int(os.environ.get("ASR_CPU_THREADS", "8"))
+# Silero VAD 前置过滤。中继自己已经做了断句和尾静音裁剪，这里再跑一遍 VAD
+# 是重复劳动：实测同一段中文 vad=True 1521~1607 ms，vad=False 1299~1344 ms，
+# 省 250 ms，**文本一字不差**（螺纹孔/件/返工都对）。留下开关，真在噪声里
+# 出现幻觉再打开。
+VAD_FILTER = os.environ.get("ASR_VAD", "0") not in ("", "0", "false", "False")
 
 app = FastAPI()
 _model = None
@@ -52,6 +62,7 @@ def get_model():
             device="cpu",
             compute_type="int8",
             download_root="/data",
+            cpu_threads=CPU_THREADS,
         )
     return _model
 
@@ -67,6 +78,7 @@ def get_detect_model():
             device="cpu",
             compute_type="int8",
             download_root="/data",
+            cpu_threads=max(1, CPU_THREADS // 2),
         )
     return _detect_model
 
@@ -84,6 +96,8 @@ def health():
         "loaded": _model is not None,
         "model": MODEL_SIZE,
         "detect_model": DETECT_MODEL if _detect_model is not None else "",
+        "cpu_threads": CPU_THREADS,
+        "vad_filter": VAD_FILTER,
     }
 
 
@@ -146,7 +160,7 @@ async def asr(
         segments, info = get_model().transcribe(
             audio if audio is not None else path,
             language=None if language in ("auto", "") else language,
-            vad_filter=True,
+            vad_filter=VAD_FILTER,
             beam_size=1,
             condition_on_previous_text=False,
             without_timestamps=True,
