@@ -141,6 +141,16 @@ class Session(threading.Thread):
         self.play_until = 0.0
         self.echo_dropped = 0
         self.echo_dropped_last = 0
+        # ---- 下行喂帧节拍 ----------------------------------------------
+        # 设备按 16 kHz 恒速消费，播放队列只有几帧（160→320 ms）的抖动余量。
+        # 每句开头先连发 pace_prime 帧把队列垫起来，之后按绝对时钟排程——
+        # time.sleep(帧长)+sendall 的实际间隔是 40.3~41.3 ms，每帧慢 0.3~1.3 ms，
+        # DMA 迟早见底，听感就是呲呲啦啦的爆音。
+        self.pace_prime = getattr(opts, "pace_prime", 3)
+        self.pace_gap_s = getattr(opts, "pace_gap_ms", 150) / 1000.0
+        self.prime_left = 0
+        self.last_audio_at = 0.0
+        self.pace_late = 0
         self.startup_tone_ms = getattr(opts, "startup_tone_ms", 0)
         self.idle_timeout_s = getattr(opts, "idle_timeout_s", 15.0)
         # 自测字幕：不经过 ASR/MT，直接往设备推一句定稿，用来单测屏幕渲染
@@ -183,14 +193,42 @@ class Session(threading.Thread):
         self.send_frame(TYPE_EVENT, 0, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
     def sender_loop(self) -> None:
+        """按帧长节拍吐下行音频。
+
+        两个坑都在这一个循环里：
+          1. 原来的写法是 sleep(帧长) 再 sendall，实测每帧实际间隔 40.3~41.3 ms，
+             比设备 40.0 ms 的消费速度慢 —— 队列从一开始就是空的，攒够一个
+             DMA 缓冲的量之后就开始周期性断流，就是"呲呲啦啦"的杂音。
+             改成绝对时钟排程后平均节拍严格等于帧长，sleep 的粒度误差不再累积。
+          2. 一句话开始时设备队列是空的，第一帧到了才开始出声，后面每帧都踩线
+             到达。所以每句头几帧连发，先把设备的播放队列垫起来。
+        """
+        next_at = 0.0
         while self.running:
             try:
                 ftype, seq, payload, flags = self.out_q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            if ftype in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM) and self.pace_s:
-                time.sleep(self.pace_s)  # 按帧长节拍，避免一次灌爆设备播放队列
-            if ftype in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM):
+            audio = ftype in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM)
+            if audio:
+                now = time.monotonic()
+                if now - self.last_audio_at > self.pace_gap_s:
+                    # 新的一句：重置排程，重新垫缓冲
+                    self.prime_left = self.pace_prime if self.pace_s else 0
+                    next_at = 0.0
+                self.last_audio_at = now
+                if self.pace_s:
+                    if self.prime_left > 0:
+                        self.prime_left -= 1
+                    else:
+                        if next_at <= 0.0 or next_at < now - self.pace_s:
+                            if next_at > 0.0 and now - next_at > self.pace_s:
+                                self.pace_late += 1
+                            next_at = now
+                        next_at += self.pace_s
+                        delay = next_at - time.monotonic()
+                        if delay > 0:
+                            time.sleep(delay)
                 # 以"真正发出去"为准刷新播报尾巴，而不是以入队为准
                 self.play_until = time.monotonic() + self.mute_guard_s
             self._send_now(ftype, seq, payload, flags)
@@ -551,8 +589,12 @@ class Session(threading.Thread):
                 last_report = now
                 # 带上这一秒的上行最大电平和噪声底：「说话多大」和「环境多吵」
                 # 是调断句参数唯一的依据，事后从日志就能读出来。
-                level = f" rms_max={self.rms_max:.0f} noise={self.noise:.0f}"
+                # pace_late 是这一秒里"排程已经过去还没发出去"的帧数，正常应为 0；
+                # 一旦持续 >0 说明中继自己跟不上实时，设备那边必然断流。
+                level = (f" rms_max={self.rms_max:.0f} noise={self.noise:.0f}"
+                         f" late={self.pace_late}")
                 self.rms_max = 0.0
+                self.pace_late = 0
                 print(
                     f"[{self.addr[0]}:{self.addr[1]}] {self.stats.snapshot()}{level}",
                     flush=True,
@@ -583,6 +625,11 @@ def main() -> None:
     ap.add_argument("--dst-lang", default="en", help="目标语言")
     ap.add_argument("--echo-delay-ms", type=int, default=0, help="逐帧回显时人为加延迟")
     ap.add_argument("--pace-ms", type=int, default=40, help="下行每帧节拍，40=16k/40ms 实时")
+    ap.add_argument("--pace-prime", type=int, default=3,
+                    help="每句开头连发的帧数，用来垫设备的播放队列（默认 3 帧=120ms，"
+                         "设备队列 8 帧，留足余量不至于溢出丢帧）")
+    ap.add_argument("--pace-gap-ms", type=int, default=150,
+                    help="相邻音频帧间隔超过该值就认为换了一句（默认 150ms）")
     ap.add_argument("--rms-floor", type=float, default=60.0,
                     help="判语音的绝对下限。实测空场底噪只有 12~13、静默峰值 18，"
                          "所以 60 就已经是很稳的底线，不用怕底噪误触发")

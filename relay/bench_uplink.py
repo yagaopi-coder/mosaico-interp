@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import io
 import json
+import os
 import socket
 import struct
 import sys
@@ -72,6 +73,57 @@ def frame_rms(x: np.ndarray) -> np.ndarray:
     return np.sqrt((a ** 2).mean(axis=1))
 
 
+def report_downlink(pcm: bytes, arrivals: list[tuple[float, int]]) -> None:
+    """量两件事，判断"呲呲啦啦"到底是音频本身的锅还是喂帧的锅。
+
+    1. **喂帧抖动**：设备播放队列只有 4×40 ms=160 ms（`AUDIO_PLAY_QUEUE_DEPTH`），
+       一帧 40 ms。喂得比实时慢，队列吃空；喂得比实时快，入队用 xQueueSend(...,0)
+       会直接丢帧。两种都会变成爆音。所以看间隔分布的 p95 与最大间隔。
+    2. **音频本身**：削顶（样本贴 ±32767）、相邻样本跳变（爆音边沿）、以及
+       40 ms 帧边界处的跳变是否异常大（帧被丢/乱序的指纹）。
+    """
+    if not arrivals or not pcm:
+        return
+    gaps = np.array([(b[0] - a[0]) * 1000 for a, b in zip(arrivals, arrivals[1:])])
+    if len(gaps):
+        print(f"  喂帧间隔 ms: 中位 {np.median(gaps):.1f}  p95 {np.percentile(gaps, 95):.1f}  "
+              f"最大 {gaps.max():.1f}")
+        for limit in (60, 120, 200):
+            n = int((gaps > limit).sum())
+            if n:
+                print(f"    超过 {limit} ms 的空档 {n} 处 ← 设备 160 ms 缓冲会被吃空")
+
+    x = np.frombuffer(pcm, dtype=np.int16).astype(np.int32)
+    clip = int((np.abs(x) >= 32760).sum())
+    if clip:
+        print(f"  削顶样本 {clip} 个 ← 音量过大或增益不当，会糊成嘶声")
+    d = np.abs(np.diff(x))
+    print(f"  相邻样本最大跳变 {d.max()}（满幅 32767）。"
+          f"人声正常在几百到两千，上万就是爆音边沿")
+    # 40 ms 帧边界处的跳变：明显高于整体均值说明帧被丢/错位
+    step = SAMPLES
+    bounds = np.array([d[i - 1] for i in range(step, len(x), step) if i - 1 < len(d)])
+    if len(bounds):
+        print(f"  帧边界跳变: 均值 {bounds.mean():.0f} / 最大 {bounds.max()}  "
+              f"（整体均值 {d.mean():.0f}）")
+    total = len(pcm) / 2 / SR
+    print(f"  RMS {np.sqrt((x.astype(np.float64) ** 2).mean()):.0f}  峰值 {np.abs(x).max()}")
+
+    try:
+        import wave as _wave
+
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".tmp", "down.wav")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with _wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SR)
+            w.writeframes(pcm)
+        print(f"  已存 {os.path.normpath(path)}（{total:.2f}s）")
+    except OSError as exc:
+        print(f"  存 wav 失败: {exc}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="111.111.111.168")
@@ -100,6 +152,8 @@ def main() -> int:
     events: list[dict] = []
     down = bytearray()
     last_down = [0.0]
+    arrivals: list[tuple[float, int]] = []  # 每帧到达时刻与字节数，用来量喂帧抖动
+    first_at = [0.0]
     stop = threading.Event()
 
     def reader() -> None:
@@ -122,6 +176,9 @@ def main() -> int:
                 if ftype in DOWN_AUDIO:
                     down.extend(payload)
                     last_down[0] = time.monotonic()
+                    if first_at[0] == 0.0:
+                        first_at[0] = last_down[0]
+                    arrivals.append((last_down[0], len(payload)))
                 elif ftype == TYPE_EVENT:
                     events.append(json.loads(payload.decode()))
 
@@ -173,6 +230,8 @@ def main() -> int:
     for e in bad:
         print(f"  {e.get('t')}: {e}")
     print(f"  下行音频 {len(down) / 2 / SR:.2f}s")
+
+    report_downlink(bytes(down), arrivals)
 
     if not mt:
         print("\n判定：没有出结果")

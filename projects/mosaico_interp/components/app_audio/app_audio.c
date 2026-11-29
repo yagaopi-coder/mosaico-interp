@@ -38,11 +38,17 @@ static const char *TAG = "app_audio";
 /* 播放结束后静默再排空：等喇叭尾音与房间混响衰减，避免下一段录到上一段。
  * 只排空 DMA 深度（约 30~90 ms）就够，排太多等于主动丢掉用户刚说的话。 */
 #define AUDIO_PLAYBACK_SETTLE_MS 60
+/* 句内等下一帧的上限。下行帧 40 ms 一帧，正常间隔就在 40 ms 上下；
+ * 超过 140 ms 还没来就算这句播完了，才做 settle + 排空麦克风。
+ * 取太短会在句中断流处反复切回采集，取太长等于白白停麦克风。 */
+#define AUDIO_PLAY_STREAM_IDLE_MS 140
 #define AUDIO_FLUSH_CHUNKS     2
 /* 统计日志不能进采集内环：UART 一行几十字节要几毫秒，会顶掉 DMA。 */
 #define AUDIO_LOG_FRAMES       250
-/* 下行播放队列深度：40 ms/帧 → 约 160 ms 抖动余量。 */
-#define AUDIO_PLAY_QUEUE_DEPTH 4
+/* 下行播放队列深度：40 ms/帧 → 约 320 ms 抖动余量。
+ * 中继侧的喂帧节拍只能做到"平均 40 ms"，WiFi 抖动一来必然有几十毫秒空档，
+ * 160 ms 太薄，实测会把 DMA 吃空；加到 8 帧后中继先垫 3 帧再按节拍喂。 */
+#define AUDIO_PLAY_QUEUE_DEPTH 8
 
 typedef struct {
     uint16_t len;
@@ -700,11 +706,20 @@ static void play_one_item(struct app_audio *state, const play_item_t *item, uint
     }
 }
 
-/* 半双工门：有下行帧就停采集、播完、静默排空，再恢复采集。 */
+/* 半双工门：有下行帧就停采集、播完、静默排空，再恢复采集。
+ *
+ * 一条句子是一串连续的 40 ms 帧。旧版每播一帧就退出循环、settle 60 ms、
+ * 再 flush 2 个 chunk 的麦克风数据（40 ms），等于每 40 ms 语音里插进 100 ms
+ * 静默——听感就是呲呲啦啦的断音，越长的句子越明显。现在只要还在来帧就一直
+ * 播下去，连续停顿超过 AUDIO_PLAY_STREAM_IDLE_MS 才认这一句结束。 */
 static void drain_playback(struct app_audio *state, uint32_t chunk)
 {
     set_mode(state, 2);
-    while (xQueueReceive(state->playq, state->play_out, 0) == pdTRUE) {
+    const TickType_t idle = pdMS_TO_TICKS(AUDIO_PLAY_STREAM_IDLE_MS);
+    while (!state->stop_requested) {
+        if (xQueueReceive(state->playq, state->play_out, idle) != pdTRUE) {
+            break; /* 空等超时：这一句播完了 */
+        }
         play_one_item(state, state->play_out, chunk);
     }
     vTaskDelay(pdMS_TO_TICKS(AUDIO_PLAYBACK_SETTLE_MS));
