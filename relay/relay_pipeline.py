@@ -219,6 +219,10 @@ class AsrClient:
             "prob": data.get("prob", 1.0),
             "detect_ms": data.get("detect_ms", 0.0),
             "duration": data.get("duration", 0.0),
+            # 幻觉护栏：服务端判这段是背稿/噪声时会清空 text 并给出原因。
+            # 这里原样带上去，让中继的段日志能解释"为什么这句没播"。
+            "dropped": data.get("dropped", ""),
+            "no_speech": data.get("no_speech", 0.0),
             "ms": ms,
         }
 
@@ -499,7 +503,9 @@ class Interpreter:
         src_text = asr["text"]
         if not src_text:
             if emit:
-                emit("asr", {"text": "", "ms": round(asr["ms"]), "empty": True})
+                emit("asr", {"text": "", "ms": round(asr["ms"]), "empty": True,
+                             "dropped": asr.get("dropped", ""),
+                             "no_speech": asr.get("no_speech", 0.0)})
             return None
 
         src_lang = self.src_lang if not self.dual else (asr["lang"] or self.last_lang)

@@ -31,6 +31,7 @@ import os
 import pathlib
 import tempfile
 import time
+import wave
 
 from fastapi import FastAPI, File, Form, UploadFile
 from faster_whisper import WhisperModel
@@ -48,10 +49,41 @@ CPU_THREADS = int(os.environ.get("ASR_CPU_THREADS", "8"))
 # 省 250 ms，**文本一字不差**（螺纹孔/件/返工都对）。留下开关，真在噪声里
 # 出现幻觉再打开。
 VAD_FILTER = os.environ.get("ASR_VAD", "0") not in ("", "0", "false", "False")
+# 长段一律补跑 VAD。原因不是精度，是**防跑飞**：
+#   seg0122（6.9 s，主要是噪声尾巴） plain 10621 ms / vad 1321 ms / no_repeat 1810 ms
+#   seg0120（6.9 s）                 plain  1121 ms
+#   seg0093（5.8 s 真人）            plain   972 ms / vad 1326 ms
+# 也就是说：段一长，whisper 就有概率陷进重复循环，吐出四百多个 token、烧掉十几秒，
+# 整条流水线跟着僵住——现场看到的"采集时间过长就开始念预置内容"就是这个。
+# 短段开 VAD 要白花 250 ms，长段开 VAD 能把 10.6 s 压回 1.3 s，所以按段长分开。
+VAD_LONG_S = float(os.environ.get("ASR_VAD_LONG", "5.0"))
 
 app = FastAPI()
 _model = None
 _detect_model = None
+
+# ---- 幻觉护栏 -------------------------------------------------------------
+# 现场症状：设备会突然念出几句从来没说过的"预置内容"。录音落盘 + 离线复算
+# 30 段真机音频后确认，那是 whisper 在**背稿**，不是固件提示音：
+#
+#   纯背稿（静音/噪声段）  no_speech_prob 0.76~0.94  '这批件的图号件号写在工艺卡上，'
+#   真人说话              no_speech_prob 0.08~0.31  '打电话给王二。'
+#   视频里的真人声        0.51~0.69                  '把好看的贴纸贴到上面。'
+#   7 秒满段被硬切        0.60（唯一漏网的）         '这批件…'
+#
+# 所以 `no_speech_prob` 是最漂亮的判据：0.75 以上没有一个真人样本，全中。
+# 它替代了原来那个 Silero VAD 的作用，还不用多花 250 ms。
+NO_SPEECH_DROP = float(os.environ.get("ASR_NO_SPEECH", "0.78"))
+# 只在语言白名单里判语言。曾经把噪声判成僧伽罗语(nn)再按 nn 转写，一段跑了
+# **16.4 秒**，整条链路当场卡死。
+ALLOWED_LANGS = tuple(x for x in os.environ.get("ASR_LANGS", "zh,en,ja").split(",") if x)
+# whisper 在非语音上最常背的几句：视频尾板 + 字幕组。出现就直接丢。
+HALLU_PHRASES = (
+    "点赞", "订阅", "转发", "打赏", "明镜", "点点栏目", "请不吝",
+    "谢谢观看", "感谢收看", "字幕由", "字幕提供", "amara", "subtitle",
+)
+# 满段（7 s 上限）判定：到这个长度还和提示词撞车，就是硬切掉的尾巴在背稿
+LONG_SEG_S = float(os.environ.get("ASR_LONG_SEG", "6.0"))
 
 
 def get_model():
@@ -98,6 +130,9 @@ def health():
         "detect_model": DETECT_MODEL if _detect_model is not None else "",
         "cpu_threads": CPU_THREADS,
         "vad_filter": VAD_FILTER,
+        "vad_long_s": VAD_LONG_S,
+        "langs": list(ALLOWED_LANGS),
+        "no_speech_drop": NO_SPEECH_DROP,
     }
 
 
@@ -112,11 +147,49 @@ def _detect(audio, hint):
     except Exception:
         return None, 0.0, (time.monotonic() - t0) * 1000
     ms = (time.monotonic() - t0) * 1000
+    if lang not in ALLOWED_LANGS:
+        # 噪声/串音会被判成 nn(僧伽罗)、bo(藏)、ii(彝) 这类。按它去转写不光
+        # 输出垃圾，还会把编码器拉进长循环——真机日志里见过 asr=16482 ms。
+        # 只认 zh/en/ja，其余一律退回 hint（上一句的语言）。
+        return (hint or "zh"), prob, ms
     if prob < DETECT_MIN and hint:
         # 极短句（"OK"）、纯噪声、两人同时说话时置信度会掉下来。
         # 这时沿用上一句的语言，比赌一个 0.3 的猜测稳。
         return hint, prob, ms
     return lang, prob, ms
+
+
+def _why_drop(text, prompt, max_ns, dur):
+    """这段文本该不该整段丢掉，返回原因（空串=保留）。
+
+    宁可丢掉一整段，也不能让设备念出一句谁都没说过的话——那是同传里最伤
+    信任的失败模式：老板会以为设备在自作主张。
+    """
+    if not text:
+        return ""
+    if max_ns >= NO_SPEECH_DROP:
+        return "no_speech"
+    low = text.lower()
+    for w in HALLU_PHRASES:
+        if w in low:
+            return "hallucination"
+    # 假名/僧伽罗/藏文/彝文混进来，说明语言判歪了或模型在乱编
+    odd = sum(
+        1 for c in text
+        if not (c.isascii() or "\u4e00" <= c <= "\u9fff" or c in "，。、？！：；“”‘’（）…—《》·")
+    )
+    if odd > max(2, len(text) * 0.15):
+        return "script"
+    # 满段硬切 + 和提示词撞车 = 尾巴上的静音在背稿。
+    # 必须同时满足"段很长"和"文本可疑(ns≥0.45)"，否则真人说出同样的词也会被误杀。
+    if prompt and dur >= LONG_SEG_S and max_ns >= 0.45:
+        for sent in prompt.replace("！", "。").replace("？", "。").split("。"):
+            sent = sent.strip()
+            if len(sent) < 6:
+                continue
+            if sent in text or text.rstrip("，。、") in sent:
+                return "prompt_echo"
+    return ""
 
 
 @app.post("/asr")
@@ -138,6 +211,9 @@ async def asr(
         prob = 1.0
         detected = ""
         audio = None
+        text = ""
+        drop = ""
+        max_ns = 0.0
 
         if auto:
             # 先解码一次，判定和转写共用同一份数组，避免重复解码。
@@ -155,18 +231,40 @@ async def asr(
         # 但没必要冒险——判定出来的语言不是 zh，就把提示词丢掉。
         prompt = initial_prompt if (initial_prompt and language == prompt_lang) else ""
 
+        # 段长决定要不要补跑 VAD（防跑飞，见文件头的实测数据）。auto 模式下已经
+        # 有解码好的数组，直接数样本；非 auto 模式读一次 wav 头，比再解码便宜。
+        if audio is not None:
+            dur_s = len(audio) / 16000.0
+        else:
+            try:
+                with wave.open(path) as wf:
+                    dur_s = wf.getnframes() / float(wf.getframerate() or 16000)
+            except Exception:
+                dur_s = 0.0
+        use_vad = VAD_FILTER or dur_s >= VAD_LONG_S
+
         # condition_on_previous_text=False：断句之间不互相"提词"，
         # 否则上一句的猜测会被带进下一句，同传里表现为越译越离谱。
         segments, info = get_model().transcribe(
             audio if audio is not None else path,
             language=None if language in ("auto", "") else language,
-            vad_filter=VAD_FILTER,
+            vad_filter=use_vad,
             beam_size=1,
             condition_on_previous_text=False,
             without_timestamps=True,
             initial_prompt=prompt or None,
         )
-        text = "".join(s.text for s in segments).strip()
+        # segments 是生成器，必须在循环里把 no_speech_prob 一起收走——
+        # 它是判"这段到底有没有人说话"的唯一可靠信号（见文件头那张表）。
+        parts = []
+        max_ns = 0.0
+        for seg in segments:
+            parts.append(seg.text)
+            max_ns = max(max_ns, seg.no_speech_prob)
+        text = "".join(parts).strip()
+        drop = _why_drop(text, prompt, max_ns, info.duration)
+        if drop:
+            text = ""
     finally:
         try:
             os.unlink(path)
@@ -179,4 +277,6 @@ async def asr(
         "prob": round(prob, 3),
         "detect_ms": round(detect_ms),
         "duration": round(info.duration, 2),
+        "no_speech": round(max_ns, 3),
+        "dropped": drop,
     }

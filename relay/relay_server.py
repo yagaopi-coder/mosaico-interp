@@ -499,6 +499,7 @@ class Session(threading.Thread):
         out_seq = 0
         pending = []  # 流式 TTS 的垫帧：只攒开头的 stream_lead 帧
         started = False
+        dropped = ""  # 被 ASR 幻觉护栏丢掉的段，记原因供日志用
 
         def flush_mt() -> None:
             """把攒着的字幕推出去。
@@ -518,7 +519,10 @@ class Session(threading.Thread):
 
         def on_event(kind: str, payload: dict) -> None:
             """流水线内部回调：MT 一出来就把字幕推上屏，不等 TTS 合成。"""
-            nonlocal pending_mt
+            nonlocal pending_mt, dropped
+            if kind == "asr" and payload.get("dropped"):
+                dropped = payload["dropped"]
+                return
             if kind != "mt" or not payload.get("dst"):
                 return
             pending_mt = {
@@ -565,6 +569,11 @@ class Session(threading.Thread):
             self.send_event({"t": "error", "code": "pipeline", "seg": seg_id})
             return
         if not res:
+            # 幻觉护栏丢掉的段要留痕，否则现场只看到"没反应"，没法判断是被挡了
+            # 还是没听清。
+            if dropped:
+                print(f"[{self.addr[0]}:{self.addr[1]}] segment #{seg_id} "
+                      f"dropped by ASR guard: {dropped}", flush=True)
             self.send_event({"t": "empty", "seg": seg_id})
             return
 
@@ -810,9 +819,12 @@ def main() -> None:
     ap.add_argument("--submit-mute", action="store_true",
                     help="段一提交就关麦（旧行为）。默认不关——ASR/MT/TTS 那 2.5 s 里"
                          "用户接着说的一半话会被整段丢掉，现场症状是长句只译出前半句")
-    ap.add_argument("--silence-frames", type=int, default=20,
-                    help="连续多少静音帧算一句结束（20=800 ms）。短了会把长句在停顿处切断——"
-                         "中文句子中间「说一句、喘一下、接着说」很常见，必须给足")
+    ap.add_argument("--silence-frames", type=int, default=25,
+                    help="连续多少静音帧算一句结束（25=1000 ms）。短了会把长句在停顿处切断——"
+                         "中文句子中间「说一句、喘一下、接着说」很常见，必须给足。"
+                         "20(800 ms) 时真人一句话仍会被切成两段；25 起才稳。"
+                         "代价是每句多等 200 ms，但半句话被切成两段要付的是两次 ASR+"
+                         "MT+TTS，反而更慢更乱")
     ap.add_argument("--min-segment-frames", type=int, default=8,
                     help="短于这个帧数的段直接丢弃（8=320 ms）。碎片送进 ASR 只会换回幻觉或空结果")
     ap.add_argument("--dump-dir", default="",

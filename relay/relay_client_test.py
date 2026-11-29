@@ -97,8 +97,10 @@ def main():
     ap.add_argument("--text", default="这个件的交期是下周五。")
     ap.add_argument("--wav")
     ap.add_argument("--out", default="/tmp/downlink.wav")
-    ap.add_argument("--silence-ms", type=int, default=800,
-                    help="说完后补多少静音触发断句（中继要 400 ms）")
+    ap.add_argument("--silence-ms", type=int, default=1200,
+                    help="段尾补多少静音（默认 1200 ms）。必须大于中继的 --silence-frames"
+                         "（现役 25 帧=1000 ms），否则永远凑不满断句条件、一条译文都不出。"
+                         "真机是持续推流的，不需要这个尾巴；这个参数只为测试客户端用")
     ap.add_argument("--wait-s", type=float, default=12.0, help="说完后继续收多久")
     ap.add_argument("--synth", choices=["edge", "piper"], default="edge",
                     help="造测试输入用哪个 TTS（默认 edge，发音更准）")
