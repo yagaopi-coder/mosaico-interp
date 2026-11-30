@@ -253,6 +253,8 @@ class Session(threading.Thread):
         self.stats = Stats()
         self.running = True
         self.hello_done = False
+        # 中继口令。为空表示不校验（局域网），非空则 hello 里必须带同一串。
+        self.expect_token = (getattr(opts, "token", "") or "").strip()
         self.session_id = f"{int(time.time()) & 0xFFFF:04x}"
         self.out_q: queue.Queue = queue.Queue(maxsize=512)
         self.segment: list[tuple[int, int, bytes]] = []
@@ -704,6 +706,20 @@ class Session(threading.Thread):
             return
         kind = obj.get("t")
         if kind == "hello":
+            # 口令校验。中继放公网之后 8780 是裸 TCP，谁扫到都能连；一个口令
+            # 挡不住有心人，但能挡住"随便扫一扫就白嫖识别+翻译额度"的那类。
+            # 空口令 = 不校验（局域网老部署），发布到公网时必须配。
+            if self.expect_token and (obj.get("tok") or "") != self.expect_token:
+                print(
+                    f"[{self.addr[0]}:{self.addr[1]}] hello rejected: bad token "
+                    f"(got {'none' if not obj.get('tok') else 'mismatch'})",
+                    flush=True,
+                )
+                self.send_event({"t": "error", "code": "bad_token"})
+                # 给发送线程一点时间把 error 吐出去，再收摊。
+                time.sleep(0.2)
+                self.running = False
+                return
             self.hello_done = True
             print(
                 f"[{self.addr[0]}:{self.addr[1]}] hello: fw={obj.get('fw')} "
@@ -882,6 +898,11 @@ def main() -> None:
     # 设备仍然直连编译期写死的地址。
     ap.add_argument("--discover-port", type=int, default=DISCOVER_PORT)
     ap.add_argument("--no-discovery", action="store_true")
+    # 中继口令：设备首帧 hello 里的 "tok" 必须跟这里一致。
+    # 局域网部署可以留空；**放到公网上必须设**，否则谁扫到 8780 都能用你的
+    # DeepSeek 额度。默认从 MOSAICO_RELAY_TOKEN 取，不写进仓库。
+    ap.add_argument("--token", default=os.environ.get("MOSAICO_RELAY_TOKEN", ""),
+                    help="中继口令；空=不校验（仅适合局域网）")
     # 翻译后端：official=DeepSeek 官方 API（默认），local=自建 OpenAI 兼容端点
     # （168 TensorFold / vLLM / 公司网关），不需要云端密钥。
     # 密钥走环境变量 MOSAICO_MT_KEY 或 relay/mt_secret.local，**绝不进仓库**
@@ -1047,7 +1068,8 @@ def main() -> None:
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((args.host, args.port))
     srv.listen(4)
-    print(f"relay listening on {args.host}:{args.port} mode={args.mode}", flush=True)
+    print(f"relay listening on {args.host}:{args.port} mode={args.mode} "
+          f"token={'set' if args.token else 'none'}", flush=True)
     if not args.no_discovery:
         start_discovery(args.port, args.discover_port)
 

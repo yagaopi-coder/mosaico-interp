@@ -44,6 +44,10 @@ typedef struct {
     uint32_t reconnect_min_ms;   /**< 退避起点，默认 1000 */
     uint32_t reconnect_max_ms;   /**< 退避上限，默认 15000 */
     uint32_t keepalive_idle_ms;  /**< 空闲多久补发 hello，默认 30000 */
+    /** 中继口令，随首帧 hello 一起发；NULL 或空串表示不校验（局域网老部署）。
+     *  中继一旦放在公网上就必须填——8780 是裸 TCP，没有口令等于谁都能蹭着
+     *  烧你的识别和翻译额度。同样指向调用方持有的常量字符串。 */
+    const char *token;
 } app_transport_config_t;
 
 /** 下行 PCM 回调；在传输任务里执行，实现方必须快速返回（投队列，不做 IO）。 */

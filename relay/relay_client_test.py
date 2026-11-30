@@ -15,6 +15,7 @@ import argparse
 import io
 import json
 import json as _json
+import os
 import socket
 import struct
 import sys
@@ -104,6 +105,8 @@ def main():
     ap.add_argument("--wait-s", type=float, default=12.0, help="说完后继续收多久")
     ap.add_argument("--synth", choices=["edge", "piper"], default="edge",
                     help="造测试输入用哪个 TTS（默认 edge，发音更准）")
+    ap.add_argument("--token", default=os.environ.get("MOSAICO_RELAY_TOKEN", ""),
+                    help="中继口令；局域网中继不校验，留空")
     args = ap.parse_args()
 
     pcm = read_wav_16k(args.wav) if args.wav else synth_zh(args.text, args.synth)
@@ -160,6 +163,9 @@ def main():
     # hello
     hello = {"t": "hello", "proto": 1, "fw": "test-client",
              "lang": ["zh", "en"], "caps": {"opus": False, "aec": False}}
+    # 中继搬到公网后要口令；局域网部署的中继不校验，留空即可。
+    if args.token:
+        hello["tok"] = args.token
     sock.sendall(encode(0x10, 0, json.dumps(hello).encode()))
     time.sleep(0.15)
 

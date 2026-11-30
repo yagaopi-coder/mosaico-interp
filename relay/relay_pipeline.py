@@ -638,6 +638,30 @@ class FrameSplitter:
         return out
 
 
+# ---- 把 piper 语言临时改到 edge（云端中继用）------------------------------
+#
+# 中继搬到弱 CPU 的云主机后，piper 的好处就没了：实测这台 2 核机器上
+# 模型**加载 9.5 s**、合成约 1x 实时（2 s 音频要 2 s），而 edge 是 1.1 s 的
+# 固定握手成本。piper 真正值钱的是"离线 + 快"，那要在自己的机器上才成立。
+#
+# 值：逗号分隔的语言码（"en"），或 all / 1 表示所有 piper 语言。
+# 默认空 = 行为与从前一致，谁的机器谁决定。
+TTS_FORCE_EDGE = {x.strip() for x in
+                  os.environ.get("MOSAICO_TTS_FORCE_EDGE", "").split(",") if x.strip()}
+
+# piper 语言被改到 edge 时用的音色。只列英文——其它语言本来就走 edge。
+EDGE_FALLBACK = {"en": "en-US-AriaNeural"}
+
+
+def tts_backend(lang):
+    """返回 (backend, voice)。环境变量可以把 piper 语言临时改到 edge。"""
+    backend, name = LANGS[lang]["tts"]
+    force = lang in TTS_FORCE_EDGE or "all" in TTS_FORCE_EDGE or "1" in TTS_FORCE_EDGE
+    if backend == "piper" and force and lang in EDGE_FALLBACK:
+        return "edge", EDGE_FALLBACK[lang]
+    return backend, name
+
+
 class TtsEngine:
     """TTS：英文走 piper（快、离线、可懂），中文走 edge-tts（质量好但不稳）。
 
@@ -668,7 +692,7 @@ class TtsEngine:
         with self._lock:
             voice = self._voices.get(lang)
             if voice is None:
-                backend, name = LANGS[lang]["tts"]
+                backend, name = tts_backend(lang)
                 if backend != "piper":
                     # 粤语/日语没有 piper 音色。硬回退只会读到不存在的 onnx，
                     # 不如让调用方看到明确错误，由 stream()/synthesize() 走 edge。
@@ -717,7 +741,7 @@ class TtsEngine:
 
         import edge_tts
 
-        voice = LANGS[lang]["tts"][1]
+        voice = tts_backend(lang)[1]
 
         async def run():
             buf = bytearray()
@@ -739,7 +763,7 @@ class TtsEngine:
 
         import edge_tts
 
-        voice = LANGS[lang]["tts"][1]
+        voice = tts_backend(lang)[1]
         q = queue.Queue()  # 不设上限：生成器被提前关掉时生产者不能卡死
         sentinel = object()
 
@@ -778,7 +802,7 @@ class TtsEngine:
 
     def stream(self, text, lang):
         """按块产出 16 kHz 单声道 s16 PCM。首块可用即出声。"""
-        if LANGS[lang]["tts"][0] == "edge":
+        if tts_backend(lang)[0] == "edge":
             got = False
             try:
                 for chunk in self._edge_stream(text, lang):
@@ -791,12 +815,18 @@ class TtsEngine:
                     # 已经发出去半句了，再拼一段 piper 会重复半句话，宁可就断这里
                     return
                 print("falling back to piper", flush=True)
-        yield from self._piper_stream(text, lang)
+        # 走 edge 的语言（中文/日语/粤语，或云端被 MOSAICO_TTS_FORCE_EDGE 改过来的
+        # 英文）大多没有 piper 音色，_piper_stream 会抛 ValueError。这里接住并
+        # 只丢这一句，别让异常冒到会话层把整条链路带下去。
+        try:
+            yield from self._piper_stream(text, lang)
+        except ValueError as exc:
+            print(f"no piper fallback for {lang!r}: {exc}", flush=True)
 
     def synthesize(self, text, lang):
         t0 = time.monotonic()
         pcm = None
-        if LANGS[lang]["tts"][0] == "edge":
+        if tts_backend(lang)[0] == "edge":
             try:
                 pcm = self._edge(text, lang)
             except Exception as exc:  # 断网/微软侧抖动：退回本地 piper

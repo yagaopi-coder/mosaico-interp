@@ -142,6 +142,7 @@ void app_transport_config_default(app_transport_config_t *out)
         .reconnect_min_ms = 1000,
         .reconnect_max_ms = 15000,
         .keepalive_idle_ms = 30000,
+        .token = NULL,
     };
 }
 
@@ -232,10 +233,20 @@ esp_err_t app_transport_create(const app_transport_config_t *cfg, app_transport_
         return ESP_ERR_NO_MEM;
     }
 
-    snprintf(h->hello_json, sizeof(h->hello_json),
-             "{\"t\":\"hello\",\"proto\":%d,\"fw\":\"%s\",\"lang\":[\"zh\",\"en\",\"ja\"],"
-             "\"caps\":{\"opus\":false,\"aec\":false}}",
-             APP_PROTO_VERSION, TRANSPORT_FW_VERSION);
+    /* 口令随首帧 hello 一起走。留出 64 字节给 token（32 位十六进制是常规长度），
+     * 加上原有字段仍在 192 以内，但别再往里塞东西——超了 snprintf 会静默截断，
+     * hello 变半截 JSON，中继那边只会当坏帧，表现是"连上了又立刻掉"。 */
+    if (h->cfg.token && h->cfg.token[0]) {
+        snprintf(h->hello_json, sizeof(h->hello_json),
+                 "{\"t\":\"hello\",\"proto\":%d,\"fw\":\"%s\",\"lang\":[\"zh\",\"en\",\"ja\"],"
+                 "\"caps\":{\"opus\":false,\"aec\":false},\"tok\":\"%s\"}",
+                 APP_PROTO_VERSION, TRANSPORT_FW_VERSION, h->cfg.token);
+    } else {
+        snprintf(h->hello_json, sizeof(h->hello_json),
+                 "{\"t\":\"hello\",\"proto\":%d,\"fw\":\"%s\",\"lang\":[\"zh\",\"en\",\"ja\"],"
+                 "\"caps\":{\"opus\":false,\"aec\":false}}",
+                 APP_PROTO_VERSION, TRANSPORT_FW_VERSION);
+    }
 
     *out = h;
     return ESP_OK;

@@ -232,6 +232,7 @@ void app_main(void)
     app_transport_config_default(&link_cfg);
     link_cfg.host = APP_RELAY_HOST;
     link_cfg.port = APP_RELAY_PORT;
+    link_cfg.token = APP_RELAY_TOKEN;
     const esp_err_t link_err = app_transport_create(&link_cfg, &application.link);
     if (link_err != ESP_OK) {
         ESP_LOGE(TAG, "Transport unavailable (0x%x); audio stays local", link_err);
@@ -239,7 +240,8 @@ void app_main(void)
         /* 音频回调不看 ctx，字幕回调把它当会话句柄用。 */
         ESP_ERROR_CHECK(app_transport_set_downlink(application.link, on_downlink_audio,
                                                   on_downlink_event, application.session));
-        ESP_LOGI(TAG, "relay target %s:%u", APP_RELAY_HOST, (unsigned)APP_RELAY_PORT);
+        ESP_LOGI(TAG, "relay target %s:%u (token %s)", APP_RELAY_HOST,
+                 (unsigned)APP_RELAY_PORT, APP_RELAY_TOKEN[0] ? "set" : "none");
     }
 
     /* 打开 codec 并把麦克风接到中继；拿不到上行就退回本地回环，至少能自测。 */
