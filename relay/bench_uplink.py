@@ -126,7 +126,7 @@ def report_downlink(pcm: bytes, arrivals: list[tuple[float, int]]) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="111.111.111.168")
+    ap.add_argument("--host", default=os.environ.get("MOSAICO_RELAY_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=8780)
     ap.add_argument("--text", required=True)
     ap.add_argument("--peak-rms", type=float, default=330.0,

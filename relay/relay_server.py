@@ -28,6 +28,10 @@ import wave
 # 语言表是纯数据，顶层导入没问题（relay_pipeline 才带 av/piper 的重依赖）
 from langs import DEFAULT_PAIR, PAIRS, parse_pair
 
+# 配置模块同样没有重依赖。它必须在 relay_pipeline 之前把值灌进 os.environ，
+# 那边 URL 和模型名都是模块级常量（导入即定型）。
+import appconfig
+
 # 设备找中继用的 UDP 发现端口。设备连上 Wi-Fi 后先直连编译期地址；连不上就向
 # 广播地址问一句"中继在哪"，这里单播回去自己的 IP:端口。
 DISCOVER_PORT = 8781
@@ -971,19 +975,51 @@ def main() -> None:
         metavar="ZH|EN",
         help="每 5 秒给设备发一条假字幕（格式：原文|译文），用来验证屏幕渲染而不必真说话",
     )
+    # 首次运行向导。不给 --setup 时，只在**没有任何配置文件**且当前是交互终端
+    # （或能开窗口）才会弹一次；无人值守启动一律跳过，退回默认值，绝不卡住。
+    ap.add_argument(
+        "--setup",
+        action="store_true",
+        help="打开设置向导（填模型端点 / API key），保存后正常启动",
+    )
+    ap.add_argument(
+        "--no-setup",
+        action="store_true",
+        help="跳过首次运行向导，直接用默认值或已有配置启动",
+    )
     args = ap.parse_args()
+
+    # 必须在任何 relay_pipeline 导入之前完成：那里的 URL/模型是模块级常量。
+    if args.setup or (not args.no_setup and not appconfig.is_configured()):
+        import setup_wizard
+        if args.setup or setup_wizard.can_gui() or setup_wizard.can_console():
+            chosen = setup_wizard.run()
+            if chosen:
+                path = appconfig.save(chosen)
+                print(f"config saved: {path}", flush=True)
+            elif args.setup:
+                print("setup cancelled", flush=True)
+                return
+        else:
+            print("未找到配置，也开不了窗口/终端，先用默认值启动。"
+                  "要指定模型端点请加 --setup，或写 ~/.mosaico/config.json", flush=True)
+    appconfig.bootstrap()
+
     # --mt 是环境变量的等价写法，方便"在外临时切官方 API"：写进 os.environ 后，
     # 后面每次构造 Translator 都会读到（Session 每连接新建，无需重启进程）。
     if args.mt:
         os.environ["MOSAICO_MT_MODE"] = args.mt
     # 启动时把当前后端打出来，但**绝不打印密钥**——这条日志会被 journald 收走。
     try:
-        from relay_pipeline import MT_MODE as _mt_mode, MT_LOCAL_MODEL as _mt_local, mt_endpoint as _mt_ep
+        from relay_pipeline import MT_MODE as _mt_mode, ASR_URL as _asr_url, mt_endpoint as _mt_ep
         _url, _model, _key = _mt_ep()
-        print(f"mt backend: {_mt_mode} model={_model} key={'yes' if _key else 'no'}", flush=True)
+        print(f"mt backend: {_mt_mode} model={_model} url={_url} "
+              f"key={'yes' if _key else 'no'}", flush=True)
+        print(f"asr: {_asr_url}", flush=True)
         if _mt_mode == "official" and not _key:
             print("mt: official 模式但没找到 API key，翻译会全部失败。"
-                  "设 MOSAICO_MT_KEY 或写 relay/mt_secret.local", flush=True)
+                  "跑 `python relay/relay_server.py --setup` 填一下，"
+                  "或设 MOSAICO_MT_KEY", flush=True)
     except Exception as exc:  # 打印失败不该挡住服务
         print(f"mt backend: unknown ({exc!r})", flush=True)
     if args.pair:

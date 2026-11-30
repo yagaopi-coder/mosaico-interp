@@ -108,7 +108,10 @@ def mt_endpoint():
     """返回 (url, model, key)。只有 official 模式带 key，local 一定是空串。"""
     if MT_MODE == "official":
         return MT_OFFICIAL_URL, MT_OFFICIAL_MODEL, read_mt_key()
-    return MT_LOCAL_URL, MT_LOCAL_MODEL, ""
+    # local 也允许带 key：自建端点（vLLM/SGLang/公司的网关）经常要鉴权。
+    # 但这里**只认显式设过的 MOSAICO_MT_KEY**，不去读 mt_secret.local ——
+    # 那个文件是给官方 API 存的，顺手发给别人的端点等于把 key 送出去。
+    return MT_LOCAL_URL, MT_LOCAL_MODEL, os.environ.get("MOSAICO_MT_KEY", "").strip()
 
 
 # 兼容旧名字：评测脚本一直按 rp.MT_URL / rp.MT_MODEL 取。

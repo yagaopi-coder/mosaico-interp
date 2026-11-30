@@ -31,7 +31,7 @@ import wave
 
 from relay_pipeline import ASR_PROMPT, wrap_wav
 
-ASR_URL = os.environ.get("MOSAICO_ASR_URL", "http://111.111.111.168:8901/asr")
+ASR_URL = os.environ.get("MOSAICO_ASR_URL", "http://127.0.0.1:8901/asr")
 SR = 16000
 
 NAME_RE = re.compile(r"seg(\d+)_rms(\d+)_(\d+)\.wav$")

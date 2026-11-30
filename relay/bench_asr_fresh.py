@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import sys
 import urllib.request
 
@@ -19,7 +20,7 @@ import edge_tts
 
 from relay_pipeline import ASR_PROMPT, wrap_wav
 
-ASR_URL = "http://111.111.111.168:8901/asr"
+ASR_URL = os.environ.get("MOSAICO_ASR_URL", "http://127.0.0.1:8901/asr")
 
 # 与 relay_pipeline.ASR_PROMPT 完全不重合，且尽量贴近车间/日常口语
 FRESH = [

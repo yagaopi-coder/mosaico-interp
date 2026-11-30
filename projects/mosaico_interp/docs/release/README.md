@@ -32,14 +32,45 @@
 
 ### 1. 中继端
 
-中继是一个 Python 程序，位于本仓库 `relay/` 目录。先确认依赖装好（`faster-whisper`、`fastapi`/`uvicorn`、`httpx`、`edge-tts`，以及 `ffmpeg` 在 PATH 里），然后：
+中继是一个 Python 程序，位于本仓库 `relay/` 目录。先确认依赖装好（`faster-whisper`、`fastapi`/`uvicorn`、`httpx`、`edge-tts`，以及 `ffmpeg` 在 PATH 里）。
+
+**第一次启动会弹一个设置窗口**，让你填翻译用哪个模型：
+
+```
+翻译用哪个模型？
+  ◉ 本地 / 自建 OpenAI 兼容端点（免密钥或用自己的 key）
+  ○ DeepSeek 官方 API（需要 API key）
+
+端点地址  http://127.0.0.1:8888/v1/chat/completions
+模型名    Qwen3.8-Flash-Next
+API Key   ••••••••
+ASR 地址  http://127.0.0.1:8902/asr
+```
+
+两个选项的区别只有一处：**地址和模型名填什么**。
+
+- 自己搭了 vLLM / SGLang / Ollama / 公司网关：选第一个，把地址换成你的 `/v1/chat/completions`，模型名照抄服务端返回的那个。端点要鉴权就填 key，不用鉴权留空。
+- 直接用 DeepSeek 云端：选第二个，地址和模型名会自动换成官方的，你只需要粘 API key（在 platform.deepseek.com 申请）。
+
+窗口里有个「测试连接」，会真的发一次 1 token 的请求，**端点 / 模型名 / 密钥三项有一个不对都会当场报出来**，省得启动完才发现每句话都翻不出来。
+
+设置存在 `~/.mosaico/config.json`，只在这台机器上，不上传、不进仓库。要改就重跑一次：
+
+```bash
+python relay/relay_server.py --setup
+```
+
+> 没有图形界面（比如在服务器上 ssh 跑）会自动退回命令行逐项问答；
+> 完全没有交互终端（定时任务、systemd）则跳过向导、用默认值启动，不会卡住。
+
+配置好之后正常启动：
 
 ```bash
 python relay/relay_server.py --port 8780 --pairs "zh:en,zh:ja,zh:yue,yue:zh"
 ```
 
 - `--pairs` 列出本次要开放的语言对；只写 `zh:en` 就只跑中英。
-- 默认翻译后端是本机的 OpenAI 兼容服务（`127.0.0.1:8888`，模型名 `Qwen3.8-Flash-Next`）。要用云端 API 就切 `--mt official`，并把密钥放进 `relay/mt_secret.local` 或环境变量 `MOSAICO_MT_KEY`——**密钥永远不进仓库、不进发布包**。
+- 想临时换后端不改配置，用 `--mt official` 或环境变量 `MOSAICO_MT_MODE`——它们的优先级高于配置文件。
 - 中继会在 UDP 8781 上应答设备的广播查找；不想开就加 `--no-discovery`。
 
 ### 2. 设备端
