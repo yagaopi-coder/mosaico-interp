@@ -111,6 +111,7 @@ static void pull_audio_telemetry(void *ctx, app_ui_telemetry_t *out)
         memcpy(out->sub_dst, sub.dst, sizeof(out->sub_dst));
         out->sub_age_ms = sub.age_ms;
         out->sub_segments = sub.segments;
+        out->thinking = sub.thinking;
     }
 }
 

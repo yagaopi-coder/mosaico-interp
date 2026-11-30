@@ -16,6 +16,10 @@ struct app_session {
     app_session_subtitle_t  sub;
     int64_t                 stamp_us;
     uint32_t                segments;
+    /* 中继收下这一段、还在识别翻译：收 status 置位，收 mt/empty/error 清位。
+     * 超时由读取侧兜底，这里只存"什么时候置的"。 */
+    bool                    thinking;
+    int64_t                 think_us;
     /* ---- 语言对：中继在 hello_ack 里下发一张可选表，设备按它做菜单 ---- */
     char                    pairs[APP_SESSION_PAIRS_MAX][APP_SESSION_PAIR_ID_MAX];
     uint8_t                 pair_count;
@@ -319,8 +323,25 @@ void app_session_on_event(void *ctx, const char *json, uint32_t bytes)
         apply_pair_ack(s, json);
         return;
     }
+    if (strncmp(kind, "\"status\"", 8) == 0) {
+        /* 中继收下了这一段，正在跑 ASR/MT/TTS。这时候麦克风还开着，但用户
+         * 完全看不到任何反馈，会以为没在听——把它标出来，屏幕上显示"翻译中"。 */
+        taskENTER_CRITICAL(&s->mux);
+        s->thinking = true;
+        s->think_us = esp_timer_get_time();
+        taskEXIT_CRITICAL(&s->mux);
+        return;
+    }
+    if (strncmp(kind, "\"empty\"", 7) == 0 || strncmp(kind, "\"error\"", 7) == 0) {
+        /* 这一段没结果（没听清 / 被护栏挡了 / 流水线出错）：赶紧把"翻译中"
+         * 熄掉，否则屏上会一直挂着等待提示。 */
+        taskENTER_CRITICAL(&s->mux);
+        s->thinking = false;
+        taskEXIT_CRITICAL(&s->mux);
+        return;
+    }
     if (strncmp(kind, "\"mt\"", 4) != 0) {
-        return; /* status / error / empty 都不影响字幕 */
+        return;
     }
 
     char src[APP_SESSION_SRC_MAX];
@@ -337,6 +358,7 @@ void app_session_on_event(void *ctx, const char *json, uint32_t bytes)
     s->segments += 1;
     s->sub.segments = s->segments;
     s->sub.valid = true;
+    s->thinking = false;
     s->stamp_us = esp_timer_get_time();
     taskEXIT_CRITICAL(&s->mux);
 }
@@ -347,10 +369,23 @@ esp_err_t app_session_read_subtitle(app_session_handle_t handle, app_session_sub
         return ESP_ERR_INVALID_ARG;
     }
     int64_t stamp;
+    int64_t think_us;
+    bool thinking;
     taskENTER_CRITICAL(&handle->mux);
     *out = handle->sub;
     stamp = handle->stamp_us;
+    thinking = handle->thinking;
+    think_us = handle->think_us;
     taskEXIT_CRITICAL(&handle->mux);
+
+    /* 中继那边一句最多 7 s，加上排队和一次重试，8 s 还没结果就当它没结果。
+     * 没有这道超时，中继某次异常会把"翻译中"永久挂在屏上。 */
+    if (thinking) {
+        const int64_t held_ms = (esp_timer_get_time() - think_us) / 1000;
+        out->thinking = held_ms >= 0 && held_ms < 8000;
+    } else {
+        out->thinking = false;
+    }
 
     if (out->valid) {
         const int64_t age_ms = (esp_timer_get_time() - stamp) / 1000;

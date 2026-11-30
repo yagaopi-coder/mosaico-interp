@@ -15,6 +15,9 @@
 #define APP_UI_DECAY_DIV 4
 /** 32767 的满量程峰值，用于折算 dBFS。 */
 #define APP_UI_PEAK_FULL 32768.0f
+/** 播报状态闪烁的节拍：4 个 tick（400 ms）亮、4 个灭。
+ *  半双工设备最容易被误解成"没在听"，静态灰字压不住，必须让它闪。 */
+#define APP_UI_BLINK_TICKS 4
 /** 字幕停留上限：超过就清屏，免得把上一句当成这一句。 */
 #define APP_UI_SUB_HOLD_MS 8000
 /** 每行可容纳的显示宽度（列）：384 px 宽 / 18 px 字号，汉字算两列。 */
@@ -28,6 +31,7 @@ struct app_ui {
     void *timer;
     app_ui_telemetry_t latest;   /* last pulled values, for app_ui_read */
     uint8_t bar_pct;             /* decayed level actually on screen */
+    uint16_t tick;               /* 刷新计数，用来做播报时的闪烁 */
     uint32_t shown_frames;
     uint32_t shown_rtt;
     char status[32];
@@ -80,17 +84,20 @@ static void format_status(char *buf, size_t len, const app_ui_telemetry_t *t)
     default:
         break;
     }
-    /* 半双工两段式：录音时电平条动，回放时电平条静止是正常的。 */
-    switch (t->mode) {
-    case 1:
-        snprintf(buf, len, "CAPTURING  MIC");
-        break;
-    case 2:
-        snprintf(buf, len, "PLAYING  BACK");
-        break;
-    default:
-        snprintf(buf, len, "STARTING");
-        break;
+    /* 半双工三态。这是用户唯一能判断"现在轮到谁说话"的地方，必须直白：
+     *   · 采集：可以说话
+     *   · 翻译中：中继已经收下这一段，正在跑识别和翻译（麦克风其实还开着，
+     *     但用户在这 2~3 s 里看不到任何反馈，不说清楚就会以为系统没在听）
+     *   · 播报：喇叭在响，这时说话会被闸门丢掉，必须停
+     * 播报这一条还要闪（见 paint），静态文字在车间光线下看不住。 */
+    if (t->mode == 2) {
+        snprintf(buf, len, "正在播报，请稍候");
+    } else if (t->thinking) {
+        snprintf(buf, len, "正在翻译，请稍候");
+    } else if (t->mode == 1) {
+        snprintf(buf, len, "正在采集，请说话");
+    } else {
+        snprintf(buf, len, "准备中");
     }
 }
 
@@ -269,8 +276,14 @@ static void paint(struct app_ui *state, const app_ui_telemetry_t *t)
     }
 
     format_status(buf, sizeof(buf), t);
+    state->tick += 1;
+    /* 播报时闪：亮 400 ms、灭 400 ms。灭的时候写成空格而不是空串——
+     * 空串在 GSP 里是"不更新"，标签会停在上一段文字上。 */
+    if (t->mode == 2 && ((state->tick / APP_UI_BLINK_TICKS) & 1u) != 0) {
+        snprintf(buf, sizeof(buf), " ");
+    }
     if (strcmp(state->status, buf) != 0) {
-        if (gsp_interp_status_val_set_text(state->ui, buf) == ESP_GSP_OK) {
+        if (gsp_interp_state_tip_set_text(state->ui, buf) == ESP_GSP_OK) {
             memcpy(state->status, buf, sizeof(state->status));
             state->status[sizeof(state->status) - 1] = '\0';
         }

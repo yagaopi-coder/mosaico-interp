@@ -22,6 +22,9 @@ typedef struct {
     uint32_t age_ms;                   /**< 距到达的毫秒数，用于超时清屏 */
     uint32_t segments;                 /**< 累计收到多少句，0 表示还没开口 */
     bool     valid;                    /**< src/dst 是否有内容 */
+    /** 中继已经收下这一段、还在识别翻译（收到 status 事件、没收到 mt）。
+     *  屏上据此显示"正在翻译，请稍候"，否则用户在这 2~3 s 里会以为没在听。 */
+    bool     thinking;
 } app_session_subtitle_t;
 
 /** 最多认几个语言对（中英/中日/普粤，留一个余量）。 */

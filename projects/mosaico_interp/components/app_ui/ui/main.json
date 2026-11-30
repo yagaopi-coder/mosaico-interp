@@ -60,16 +60,17 @@
     {
       "type": "label",
       "parent": -1,
-      "name": "status_val",
-      "bind": "status_val",
+      "name": "state_tip",
+      "bind": "state_tip",
       "x": 48,
-      "y": 86,
+      "y": 84,
       "w": 384,
-      "h": 20,
-      "text": "INITIALIZING",
-      "font_size": 15,
-      "fg_color": "#6E7A8A",
-      "font_charset": "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -.:x"
+      "h": 26,
+      "text": "准备中",
+      "font_size": 18,
+      "fg_color": "#E8B44A",
+      "font": "fonts/NotoSansSC-Regular.subset.ttf",
+      "font_charset_file": "fonts/zh_charset.txt"
     },
     {
       "type": "label",
