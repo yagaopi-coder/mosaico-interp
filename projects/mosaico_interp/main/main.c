@@ -2,6 +2,7 @@
 #include "app_audio.h"
 #include "app_config.h"
 #include "app_display.h"
+#include "app_opus.h"
 #include "app_network.h"
 #include "app_session.h"
 #include "app_transport.h"
@@ -32,13 +33,34 @@ static struct {
     app_ui_handle_t panel;
     app_transport_handle_t link;
     app_session_handle_t session;
+    /** 上行是否走 Opus。编码器初始化成功才置位，否则一路裸 PCM。 */
+    bool opus_up;
 } application;
 
-/* 上行：音频任务交出 40 ms 单声道帧，这里只入队，不做任何 IO。 */
+/* 上行：音频任务交出 40 ms 单声道帧，这里只入队，不做任何 IO，也**不做编码**。
+ *
+ * 2026-11-30：上行改走 Opus（裸 PCM 一帧 1280 B、25 帧/s 就是 32 KB/s，这个
+ * 体量把产品锁死在"只能选境内机房"——实测家用宽带到香港晚高峰只剩 11 KB/s，
+ * 设备 send 缓冲打满、每帧被卡 1 s，三分之二音频上不了线。Opus 24 kbps 一帧
+ * 约 120 B，压十倍，跨境和手机热点都跑得动）。
+ *
+ * 🔴 编码本身搬到了 app_opus 自己的线程里，这里只 push 队列。原因是 coredump
+ * 实测 Opus 编码链要 ~13 KB 栈，而音频任务只有 4 KB，直接编就是越界+看门狗
+ * 复位（11-30 连着两次把设备顶进 recovery）。队列满时退回裸 PCM——中继两种
+ * 帧类型都认，所以这 40 ms 不会丢，只是这一次传输变大。 */
 static void push_uplink(void *ctx, const uint8_t *pcm, uint32_t bytes)
 {
     (void)ctx;
+    if (app_opus_submit(pcm, bytes)) {
+        return;
+    }
     app_transport_send_audio(application.link, pcm, bytes);
+}
+
+/* 编码线程的出口：把 Opus 包发出去。返回 0 成功、<0 表示链路已死。 */
+static int opus_sink(const uint8_t *pkt, uint32_t bytes)
+{
+    return app_transport_send_audio_opus(application.link, pkt, bytes) == ESP_OK ? 0 : -1;
 }
 
 /* 下行音频：同样只投队列；播放由音频任务负责，半双工门在 app_audio 内部。 */
@@ -234,6 +256,18 @@ void app_main(void)
     link_cfg.host = APP_RELAY_HOST;
     link_cfg.port = APP_RELAY_PORT;
     link_cfg.token = APP_RELAY_TOKEN;
+    /* Opus 编码器先于链路初始化：hello 里的 caps.opus 要如实反映能力。
+     * 失败不致命，回退裸 PCM——32 KB/s 在局域网能用，只是公网吃亏。 */
+    link_cfg.opus_up = false;
+    if (app_opus_init() == ESP_OK) {
+        link_cfg.opus_up = true;
+        application.opus_up = true;
+        ESP_LOGI(TAG, "uplink codec: opus %d bps (%d ms/frame), ~%d B/s",
+                 app_opus_bitrate(), APP_OPUS_FRAME_MS,
+                 app_opus_bitrate() / 8);
+    } else {
+        ESP_LOGW(TAG, "opus unavailable, falling back to raw PCM (32 KB/s)");
+    }
     const esp_err_t link_err = app_transport_create(&link_cfg, &application.link);
     if (link_err != ESP_OK) {
         ESP_LOGE(TAG, "Transport unavailable (0x%x); audio stays local", link_err);
@@ -241,6 +275,8 @@ void app_main(void)
         /* 音频回调不看 ctx，字幕回调把它当会话句柄用。 */
         ESP_ERROR_CHECK(app_transport_set_downlink(application.link, on_downlink_audio,
                                                   on_downlink_event, application.session));
+        /* 编码线程的出口要等链路建好才能注册；音频还没启动，不会漏帧。 */
+        app_opus_set_sink(opus_sink);
         ESP_LOGI(TAG, "relay target %s:%u (token %s)", APP_RELAY_HOST,
                  (unsigned)APP_RELAY_PORT, APP_RELAY_TOKEN[0] ? "set" : "none");
     }

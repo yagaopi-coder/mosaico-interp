@@ -19,6 +19,16 @@
 
 static const char *TAG = "app_audio";
 
+/* 保持 4 KB：这条任务只做"读 I2S → 下混 → 入队"和播放，栈一直够用。
+ *
+ * 2026-11-30 一度把它加到 12 KB，是因为上行改 Opus 后 coredump 指到
+ * `audio_task → task_stream → push_uplink → app_opus_encode → ... → silk_Encode`
+ * 越界（mcause=27，IDF 的硬件栈保护）。但真因不是这条任务小气，而是**编码
+ * 根本不该待在这里**：从 TCB 读出来的实测值是 Opus 编码链要 ~13 KB 栈，
+ * 加到 12 KB 都不够，而且编码一慢就拖累麦克风采集。
+ *
+ * 结论：编码搬去 app_opus 自己的线程（24 KB 栈），这里恢复 4 KB——上行回调
+ * 现在只是 xQueueSend(超时 0)，深不到几十字节。 */
 #define AUDIO_TASK_STACK_BYTES 4096
 /* 必须高于 UI/网络等任务：DMA 只有几十毫秒余量，被抢占就是丢帧。 */
 #define AUDIO_TASK_PRIORITY    12

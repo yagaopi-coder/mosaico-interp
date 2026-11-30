@@ -246,13 +246,15 @@ esp_err_t app_transport_create(const app_transport_config_t *cfg, app_transport_
     if (h->cfg.token && h->cfg.token[0]) {
         snprintf(h->hello_json, sizeof(h->hello_json),
                  "{\"t\":\"hello\",\"proto\":%d,\"fw\":\"%s\",\"lang\":[\"zh\",\"en\",\"ja\"],"
-                 "\"caps\":{\"opus\":false,\"aec\":false},\"tok\":\"%s\"}",
-                 APP_PROTO_VERSION, TRANSPORT_FW_VERSION, h->cfg.token);
+                 "\"caps\":{\"opus\":%s,\"aec\":false},\"tok\":\"%s\"}",
+                 APP_PROTO_VERSION, TRANSPORT_FW_VERSION,
+                 h->cfg.opus_up ? "true" : "false", h->cfg.token);
     } else {
         snprintf(h->hello_json, sizeof(h->hello_json),
                  "{\"t\":\"hello\",\"proto\":%d,\"fw\":\"%s\",\"lang\":[\"zh\",\"en\",\"ja\"],"
-                 "\"caps\":{\"opus\":false,\"aec\":false}}",
-                 APP_PROTO_VERSION, TRANSPORT_FW_VERSION);
+                 "\"caps\":{\"opus\":%s,\"aec\":false}}",
+                 APP_PROTO_VERSION, TRANSPORT_FW_VERSION,
+                 h->cfg.opus_up ? "true" : "false");
     }
 
     *out = h;
@@ -345,6 +347,19 @@ esp_err_t app_transport_send_audio(app_transport_handle_t h, const uint8_t *pcm,
     const uint16_t seq = h->tx_seq++;
     item->len = (uint16_t)encode_frame(item->data, APP_PROTO_TYPE_AUDIO_UP, 0, seq, pcm,
                                        (uint16_t)bytes);
+    enqueue_frame(h, item);
+    return ESP_OK;
+}
+
+esp_err_t app_transport_send_audio_opus(app_transport_handle_t h, const uint8_t *pkt, uint32_t bytes)
+{
+    if (!h || !pkt || bytes == 0 || bytes > APP_PROTO_MAX_PAYLOAD) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    tx_item_t *item = h->audio_scratch; /* 音频任务独占，无需加锁 */
+    const uint16_t seq = h->tx_seq++;
+    item->len = (uint16_t)encode_frame(item->data, APP_PROTO_TYPE_AUDIO_UP_OPUS, 0, seq,
+                                       pkt, (uint16_t)bytes);
     enqueue_frame(h, item);
     return ESP_OK;
 }

@@ -23,6 +23,10 @@ typedef enum {
     APP_PROTO_TYPE_AUDIO_UP = 0x01,
     APP_PROTO_TYPE_AUDIO_DOWN_PCM = 0x02,
     APP_PROTO_TYPE_AUDIO_DOWN_STREAM = 0x03,
+    /** 上行 Opus 包（每个载荷是一个完整 Opus 包，40 ms / 16 kHz 单声道）。
+     *  和 0x01 的区别只有编码：0x01 是裸 PCM 1280 B，0x04 是 Opus 约
+     *  120 B。中继两种都认，所以老固件不会因为这条改动静默失效。 */
+    APP_PROTO_TYPE_AUDIO_UP_OPUS = 0x04,
     APP_PROTO_TYPE_EVENT = 0x10,
     APP_PROTO_TYPE_METRICS = 0x11,
 } app_proto_type_t;
@@ -48,6 +52,10 @@ typedef struct {
      *  中继一旦放在公网上就必须填——8780 是裸 TCP，没有口令等于谁都能蹭着
      *  烧你的识别和翻译额度。同样指向调用方持有的常量字符串。 */
     const char *token;
+    /** 上行是否用 Opus 编码（固件在 app_opus_init 成功后置位）。
+     *  只影响 hello 里 caps.opus 的取值：中继据此知道该用哪种解码，但
+     *  实际以帧类型为准（0x01=裸 PCM，0x04=Opus），所以协商只是提示。 */
+    bool opus_up;
 } app_transport_config_t;
 
 /** 下行 PCM 回调；在传输任务里执行，实现方必须快速返回（投队列，不做 IO）。 */
@@ -88,6 +96,10 @@ esp_err_t app_transport_start(app_transport_handle_t h);
 
 /** 排队发送一帧 AUDIO_UP；队列满则丢最旧并累计 tx_dropped，绝不阻塞音频任务。 */
 esp_err_t app_transport_send_audio(app_transport_handle_t h, const uint8_t *pcm, uint32_t bytes);
+
+/** 发送一个上行 Opus 包。语义与 send_audio 相同，只是帧类型换成 0x04、
+ *  载荷小得多（约 120 B vs 1280 B）。 */
+esp_err_t app_transport_send_audio_opus(app_transport_handle_t h, const uint8_t *pkt, uint32_t bytes);
 
 /** 排队发送一帧 EVENT（JSON）；同样不阻塞。 */
 esp_err_t app_transport_send_event(app_transport_handle_t h, const char *json);

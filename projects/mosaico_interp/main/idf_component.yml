@@ -9,3 +9,16 @@ dependencies:
   espressif/esp-gsp: "==1.5.1"
   # The BSP display adapter uses headers deprecated by LVGL 9.6.
   lvgl/lvgl: "==9.5.0"
+  # 上行语音编码用 libopus（见 CMakeLists 里的 MOSAICO_OPUS_ROOT）。
+  # 不走组件注册表：components-file.espressif.com 在本机返回 403。
+  # 也不用 78/esp-opus-encoder 那个 C++ 封装——音频路径上用不到 std::vector
+  # 和 std::function，直接调 opus_encode 更省、码率和复杂度也更可控。
+  #
+  # 🔴 esp_lvgl_adapter 显式声明：它本来是 esp-mosaico-bsp 的条件依赖
+  # （`if: $CONFIG{BSP_DISPLAY_ENABLE} && $CONFIG{BSP_DISPLAY_LVGL_ENABLE}`），
+  # 而依赖求解发生在 sdkconfig 生效之前，条件恒为假，于是它被判成"无用"并要求
+  # 从 managed_components 里删掉。之前那份 dependencies.lock 里它已经在，所以
+  # 走的是"跳过求解"路径没暴露；2026-11-30 我误删 build/（sdkconfig 在里面）
+  # 触发重新求解，链式把 esp_lvgl_adapter/esp_lv_fs/knob/qoi 全判成无用。
+  # 解法就是在这儿钉住版本，让它无条件进解。
+  espressif/esp_lvgl_adapter: "==0.6.2"

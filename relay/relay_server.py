@@ -96,6 +96,11 @@ VERSION = 1
 TYPE_AUDIO_UP = 0x01
 TYPE_AUDIO_DOWN_PCM = 0x02
 TYPE_AUDIO_DOWN_STREAM = 0x03
+# 上行 Opus 包。每个载荷是一个完整 Opus 包（40 ms / 16 kHz 单声道）。
+# 设备端 app_opus.c 用 libopus 24 kbps 编码，一包约 120 B —— 裸 PCM 是
+# 1280 B，压了十倍。这条改动的动机见 relay_config.local.h：32 KB/s 的裸 PCM
+# 决定了设备只能连境内机房，跨境晚高峰直接掉到 11 KB/s 跑不动。
+TYPE_AUDIO_UP_OPUS = 0x04
 TYPE_EVENT = 0x10
 TYPE_METRICS = 0x11
 
@@ -111,6 +116,7 @@ SAMPLE_RATE = 16000  # 上行固定 16 kHz 单声道 s16，40 ms = 1280 B
 
 TYPE_NAMES = {
     TYPE_AUDIO_UP: "AUDIO_UP",
+    TYPE_AUDIO_UP_OPUS: "AUDIO_UP_OPUS",
     TYPE_AUDIO_DOWN_PCM: "AUDIO_DOWN_PCM",
     TYPE_AUDIO_DOWN_STREAM: "AUDIO_DOWN_STREAM",
     TYPE_EVENT: "EVENT",
@@ -123,6 +129,83 @@ def encode_frame(ftype: int, seq: int, payload: bytes = b"", flags: int = 0) -> 
     if len(payload) > MAX_PAYLOAD:
         raise ValueError(f"payload {len(payload)} > {MAX_PAYLOAD}")
     return HEADER.pack(MAGIC, VERSION, ftype, flags, len(payload), seq & 0xFFFF) + payload
+
+
+class OpusUplinkDecoder:
+    """把设备发来的 Opus 包解回 16 kHz 单声道 s16 PCM。
+
+    为什么用 PyAV 而不是 opuslib：中继本来就依赖 PyAV 解 edge-tts 的 MP3，
+    不需要再往三台机器上装一套 libopus 的 Python 绑定。
+
+    几个必须知道的细节：
+      · Opus 解码器**永远输出 48 kHz**（libopus 内部固定 48k），不是编码时的
+        16k。所以解完必须自己重采样回 16k，否则 ASR 会按 48k 去理解，音调、
+        语速全错（表现为识别出一堆乱码）。
+      · 裸 Opus 包（没有 Ogg 封装）必须给 extradata，否则解码器不知道声道数和
+        预跳过样本数，会直接报 "missing extradata"。这里手工拼一个最小的
+        OpusHead：magic + 版本 1 + 单声道 + preskip 312 + 输入采样率 16000 +
+        增益 0 + 声道映射 0。preskip 取 312 是 libopus 在 16 kHz 下的标准值。
+      · 取 PCM 必须用 `frame.to_ndarray()`，不能用 `bytes(frame.planes[0])`：
+        后者返回的是按 64 字节对齐的整块缓冲，会多带尾部填充（11-29 在 MP3
+        解码上踩过，整段音频被拉长 24% 并掺噪声）。
+    """
+
+    def __init__(self) -> None:
+        self._ctx = None
+        self._resampler = None
+        self._failures = 0
+        self._packets = 0
+
+    def _ensure(self) -> bool:
+        if self._ctx is not None:
+            return True
+        try:
+            import av
+
+            head = (
+                b"OpusHead"
+                + bytes([1, 1])                  # 版本 1，单声道
+                + struct.pack("<H", 312)          # pre-skip
+                + struct.pack("<I", SAMPLE_RATE)  # 原始输入采样率
+                + struct.pack("<h", 0)            # 输出增益
+                + bytes([0])                      # 声道映射族 0
+            )
+            ctx = av.CodecContext.create("opus", "r")
+            ctx.extradata = head
+            ctx.open()
+            self._ctx = ctx
+            self._resampler = av.AudioResampler(format="s16", layout="mono",
+                                                rate=SAMPLE_RATE)
+        except Exception as exc:  # 缺 av / 缺 opus 解码器都走这里
+            print(f"opus decoder unavailable: {exc!r}", flush=True)
+            self._ctx = None
+            return False
+        return True
+
+    def decode(self, packet: bytes) -> bytes:
+        """返回 16 kHz s16 mono PCM；失败返回空 bytes（这一帧丢掉，不拆会话）。"""
+        if not self._ensure():
+            return b""
+        try:
+            import av
+
+            out = bytearray()
+            for frame in self._ctx.decode(av.Packet(bytes(packet))):
+                for res in self._resampler.resample(frame):
+                    out += res.to_ndarray().tobytes()
+            self._packets += 1
+            return bytes(out)
+        except Exception as exc:
+            self._failures += 1
+            # 只在头几次和每 200 次打日志：解码失败往往是单包损坏，
+            # 每包都打会把现场日志刷没。
+            if self._failures <= 3 or self._failures % 200 == 0:
+                print(f"opus decode failed ({self._failures}): {exc!r}", flush=True)
+            return b""
+
+    @property
+    def stats(self) -> str:
+        return f"opus_pkts={self._packets} err={self._failures}"
 
 
 class Stats:
@@ -266,6 +349,9 @@ class Session(threading.Thread):
         self.demo = tuple(demo.split("|", 1)) if "|" in demo else None
         self.demo_last = 0.0
         self.stats = Stats()
+        # 上行 Opus 解码器：懒初始化（第一次收到 0x04 帧才建），老固件走
+        # 裸 PCM 时完全不碰它，也就不需要 av 里有 opus 解码器。
+        self.opus = OpusUplinkDecoder()
         self.running = True
         self.hello_done = False
         # 中继口令。为空表示不校验（局域网），非空则 hello 里必须带同一串。
@@ -1041,6 +1127,14 @@ class Session(threading.Thread):
                     self.stats.frames_up += 1
                     self.stats.bytes_up += plen
                     self.handle_audio(seq, flags, payload)
+                elif ftype == TYPE_AUDIO_UP_OPUS:
+                    # 解回 16 kHz PCM 之后走同一条路径：断句、AGC、ASR 全都不变。
+                    # 解不出来就丢这一帧——单包损坏不该拆掉整条会话。
+                    self.stats.frames_up += 1
+                    self.stats.bytes_up += plen
+                    pcm = self.opus.decode(payload)
+                    if pcm:
+                        self.handle_audio(seq, flags, pcm)
                 elif ftype == TYPE_EVENT:
                     self.handle_event(payload)
                 elif ftype == TYPE_METRICS:
