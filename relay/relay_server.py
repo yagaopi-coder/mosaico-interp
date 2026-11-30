@@ -252,6 +252,10 @@ class Session(threading.Thread):
         self.down_take = 0
         self.last_take = 0
         self.pace_late = 0
+        # 播报积压上限：TTS 生产快于实时消费，不设上限就会越拖越长
+        self.backlog_cap = max(0, getattr(opts, "backlog_cap_ms", 2000)) // 40
+        self.backlog_trimmed = 0
+        self.backlog_dropped = 0
         # 句中断供次数：流式 TTS 的块来得不均匀，喂帧中途饿过几次。
         # 只做观测，不触发垫帧（垫帧会把设备的播放队列顶爆）。
         self.tx_stall = 0
@@ -303,6 +307,45 @@ class Session(threading.Thread):
 
     def send_event(self, obj: dict) -> None:
         self.send_frame(TYPE_EVENT, 0, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def _pending_audio_frames(self) -> int:
+        """发送队列里还没发出去的音频帧数（一帧 40 ms）。"""
+        # queue.Queue 拿到互斥锁才能取底层 deque，这个循环里只有发送线程在消费，
+        # 这里只在句首调一次，抢锁的几个微秒无所谓。
+        with self.out_q.mutex:
+            return sum(1 for it in self.out_q.queue
+                       if it[0] in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM))
+
+    def trim_backlog(self, cap_frames: int) -> int:
+        """播报积压超上限时，砍掉最旧的未播音频，只留最新的一段。
+
+        为什么必须砍：TTS 合成比实时快一个量级（7.2 s 的音频 1.4 s 就合成完），
+        而发送线程严格按 40 ms/帧吐，**生产永远快于消费**。中继一次只处理一句，
+        但 out_q 有 512 帧（20.5 s）的缓冲，于是每说完一句就多积一句：
+        第 3 句入队时第 1 句还在播，用户听到的译文永远落后两三句，而且队列一满
+        就 `out queue full` 丢单个帧 —— 音频中间被挖掉 40 ms / 80 ms 的洞，
+        听起来正是"回放顿挫"。老板 2026-11-30 的原话是"回放都跟不上采集，
+        回放顿挫严重"。
+
+        同传的语义本来就该是"最新的优先"：三句前的译文播完对用户毫无价值，
+        还会把麦克风关得更久（软件 AEC 靠播报结束解闸）。所以只在**句首**
+        砍，砍的是上一句没播完的尾巴，绝不切当前这一句——句中被砍会变成
+        半截单词，比漏一句更难听。
+        """
+        pend = self._pending_audio_frames()
+        if pend <= cap_frames:
+            return 0
+        with self.out_q.mutex:
+            items = list(self.out_q.queue)
+            self.out_q.queue.clear()
+            audio_idx = [i for i, it in enumerate(items)
+                         if it[0] in (TYPE_AUDIO_DOWN_PCM, TYPE_AUDIO_DOWN_STREAM)]
+            drop = set(audio_idx[:len(audio_idx) - cap_frames])
+            kept = [it for i, it in enumerate(items) if i not in drop]
+            self.out_q.queue.extend(kept)
+            self.out_q.not_full.notify_all()
+        self.backlog_trimmed += 1
+        return len(drop)
 
     def sender_loop(self) -> None:
         """按帧长节拍吐下行音频。
@@ -418,6 +461,11 @@ class Session(threading.Thread):
                           f"({salvaged * 0.04:.2f}s) as a new segment", flush=True)
                 else:
                     self.segment.clear()
+                # 段被清空了，段龄计时必须一起归零。留着旧值的话，下一段攒到
+                # 第 2 帧就会被 `now - seg_started_us > max_segment_s` 判成超龄，
+                # 切出一个几十毫秒的碎段送去 ASR（日志里那些 0.36 s / 0.96 s
+                # 的 cut=age 就是这么来的）。
+                self.seg_started_us = 0.0
                 self.silent_run = 0
                 return
 
@@ -743,6 +791,16 @@ class Session(threading.Thread):
             nonlocal out_seq, started
             if not started:
                 if not pending:
+                    # 新的一句要开口了：先把上一句没播完的积压砍掉。
+                    # 这一步必须在 down_take += 1（发送线程据此重排时钟、
+                    # 垫 3 帧）之前做，否则会先垫缓冲再砍，白垫一遍。
+                    if self.backlog_cap:
+                        cut = self.trim_backlog(self.backlog_cap)
+                        if cut:
+                            self.backlog_dropped += cut
+                            print(f"backlog trim: dropped {cut} stale frames "
+                                  f"({cut * 0.04:.2f}s) of the previous sentence",
+                                  flush=True)
                     self.down_take += 1  # 这句的第一帧：发送线程据此垫缓冲
                     flush_mt()
                 pending.append(frame)
@@ -1015,7 +1073,9 @@ class Session(threading.Thread):
                 # pace_late 是这一秒里"排程已经过去还没发出去"的帧数，正常应为 0；
                 # 一旦持续 >0 说明中继自己跟不上实时，设备那边必然断流。
                 level = (f" rms_max={self.rms_max:.0f} noise={self.noise:.0f}"
-                         f" late={self.pace_late} txstall={self.tx_stall}")
+                         f" late={self.pace_late} txstall={self.tx_stall}"
+                         f" lag={self._pending_audio_frames() * 0.04:.1f}s"
+                         f" trim={self.backlog_trimmed}")
                 self.rms_max = 0.0
                 self.pace_late = 0
                 self.tx_stall = 0
@@ -1079,6 +1139,11 @@ def main() -> None:
     ap.add_argument("--stream-lead-frames", type=int, default=4,
                     help="流式 TTS 每句先攒几帧再交给发送队列（默认 4 帧=160ms，"
                          "跟设备 8 帧播放队列叠起来够 480ms 抖动余量）")
+    ap.add_argument("--backlog-cap-ms", type=int, default=2000,
+                    help="播报积压上限（毫秒，默认 2000）。TTS 合成远快于实时播放，"
+                         "不封顶就会越积越多：用户听到的译文落后两三句，而且队列一满"
+                         "就按单帧丢，音频中间被挖洞=顿挫。超限时在**句首**砍掉上一句"
+                         "没播完的尾巴，保证播报永远只落后一句以内。设 0 关闭")
     ap.add_argument("--rms-floor", type=float, default=60.0,
                     help="判语音的绝对下限。实测空场底噪只有 12~13、静默峰值 18，"
                          "所以 60 就已经是很稳的底线，不用怕底噪误触发")
@@ -1120,16 +1185,22 @@ def main() -> None:
                     help="单次关麦的上限（秒）。流水线卡死时兜底解闸，避免永久收不到话")
     ap.add_argument("--no-mute", action="store_true",
                     help="关闭播报关麦（软件 AEC）。只为对照实验，正常必须开着")
-    ap.add_argument("--max-segment-seconds", type=float, default=8.0,
+    ap.add_argument("--max-segment-seconds", type=float, default=15.0,
                     help="一段最长攒多久（秒，按墙钟算）。帧数上限管不住"
-                         "「帧来得慢」：上行丢帧时 120 帧可能要走十几秒，屏幕却"
-                         "一直显示正在采集。到点无条件切，绝不允许无限采样")
-    ap.add_argument("--max-segment-frames", type=int, default=120,
-                    help="一句最长多少帧（120=4.8 s）。正常靠静音断句，这只是兜底上限。"
-                         "原来是 175（7 s）：英文长句一口气十几秒不带停顿，撞上限后"
-                         "第一段要等 7 s 才切、再加 1.6 s 识别，用户说长句时会有近 "
-                         "10 s 完全没反应，观感就是「长句捕捉不到」。改成 4.8 s 后第一"
-                         "段出得早，代价是长句会被切成几段分别翻译（同传本来就是逐段翻）")
+                         "「帧来得慢」：上行丢帧时 175 帧可能要走十几秒，屏幕却"
+                         "一直显示正在采集。到点无条件切，绝不允许无限采样。"
+                         "15 s 是纯兜底，正常永远走不到——"
+                         "2026-11-30 先用 8 s 试过，结果上行一抖动就把 3.6 s 的"
+                         "整句判成「超龄」切碎，段数翻倍、回放顿挫，用户当场反馈"
+                         "「变得很卡」。兜底值必须远大于正常断句时长，否则就等于"
+                         "把断句权交给了网络抖动")
+    ap.add_argument("--max-segment-frames", type=int, default=175,
+                    help="一句最长多少帧（175=7 s）。正常靠静音断句，这只是兜底上限。"
+                         "2026-11-30 曾改成 120（4.8 s）想让长句早点出结果，实测是"
+                         "倒退：段数翻倍 → 每段都要跑一遍 ASR+MT+TTS（每段固定开销"
+                         "约 2 s，占段长比例随段变短而暴涨）→ 队列跟不上、播报拼接点"
+                         "翻倍，回放顿挫到「跟不上采集」。**同传的延迟主要来自播报，"
+                         "不来自段长；靠切碎降延迟是负优化。**")
     ap.add_argument(
         "--startup-tone-ms",
         type=int,

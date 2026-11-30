@@ -67,6 +67,9 @@ RTC_NOINIT_ATTR static uint32_t s_trace_stage;
  * 判据是"最后一次发送成功"的时间，所以瞬时拥塞不会触发；
  * 只有对端真的没了（半开连接）才会走到这里。 */
 #define TRANSPORT_TX_DEAD_US       (20LL * 1000 * 1000)
+/* 单帧最长允许拖多久凑齐。一帧只有 1288 B，正常情况一个 send 就完；
+ * 要拖到秒级说明链路真的塞死了。见 send_all 里"绝不留下半帧"的说明。 */
+#define TRANSPORT_FRAME_DEAD_US    (2000LL * 1000)
 /* 拨号门：没有 IP 就绝不碰 socket()。
  * lwIP 的 tcpip 线程由 app_network 拉起；在它之前建 socket 会直接踩
  * "Invalid mbox" 断言复位（coredump 已确认）。 */
@@ -527,27 +530,49 @@ static esp_err_t connect_socket(struct app_transport *h)
     return ESP_OK;
 }
 
-/* 返回 1 = 发完；0 = 这一轮发不动（链路在堵，但连接还活着）；-1 = socket 已死。
+/* 返回 1 = 发完；-1 = socket 已死 / 帧已残缺必须重连。
  *
- * 以前这里只有 true/false：SO_SNDTIMEO 到期也当成"socket 不可用"，于是
- * 一次几百毫秒的上行拥塞就触发重连——设备要重新拨号、重新 hello、重新等
- * 首帧，用户听到的是 2~4 秒空白。公网中继上这种瞬时拥塞是常态，不能判死。
- * 现在把 EAGAIN/EWOULDBLOCK/EINTR 单独摘出来，只丢这一帧，连接留着；
- * 真死链由 net_task 里"连续 N 秒没有一次发送成功"来判。 */
+ * 🔴 这里只允许两种结果：**整帧发出去，或者判死链重连**。绝对不能"发一半就走"。
+ *
+ * 原来的写法在 EAGAIN 时直接 `return 0`，注释还写着"只丢这一帧，连接留着"——
+ * 这是错的：`send` 可能只送出去一部分（1288 B 里送进 700 B 就满了），剩下的
+ * 那 588 B 一丢，对端收到的就是半个帧头 + 半截音频，后续所有字节都错位，
+ * 解析器只能一直找 magic 重新同步，**整条上行流被污染**。中继侧的 bad 计数
+ * 就是这件事的痕迹（2026-11-30 实测 bad=1）。
+ *
+ * 更要命的是它污染的不是一帧而是几个帧周期：重连之后设备要重新 hello、重新
+ * 等首帧，用户听到的就是一段空白。既然半帧已经把流废掉了，就不如老老实实
+ * 承认连接不可用——判死链、重连，从干净的状态开始。
+ *
+ * 拖到 TRANSPORT_FRAME_DEAD_US 还没凑齐，说明链路已经塞死到一个帧都过不去，
+ * 这时候继续等只是把麦克风一直堵着，同样该断。
+ */
 static int send_all(struct app_transport *h, const uint8_t *data, uint32_t len)
 {
     uint32_t sent = 0;
+    const int64_t deadline = now_us() + (int64_t)TRANSPORT_FRAME_DEAD_US;
     while (sent < len) {
         const int n = send(h->sock, data + sent, len - sent, 0);
-        if (n <= 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                h->stats.tx_stalls += 1;
-                return 0;
-            }
-            ESP_LOGW(TAG, "send failed (%d, errno=%d)", n, errno);
-            return -1;
+        if (n > 0) {
+            sent += (uint32_t)n;
+            continue;
         }
-        sent += (uint32_t)n;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            if (now_us() >= deadline) {
+                h->stats.tx_stalls += 1;
+                ESP_LOGW(TAG, "send stuck with %u/%u bytes left, dropping link",
+                         (unsigned)(len - sent), (unsigned)len);
+                return -1;
+            }
+            /* 等发送缓冲腾出位置再接着填同一帧，绝不换下一帧。
+             * 20 ms 一片：既不会白烧 CPU，也不会让拥塞时的等待变成
+             * 一次 1 s 的 SO_SNDTIMEO 阻塞。 */
+            struct pollfd p = {.fd = h->sock, .events = POLLOUT, .revents = 0};
+            (void)poll(&p, 1, 20);
+            continue;
+        }
+        ESP_LOGW(TAG, "send failed (%d, errno=%d)", n, errno);
+        return -1;
     }
     h->last_tx_us = now_us();
     return 1;
@@ -588,7 +613,9 @@ static int flush_tx_queue(struct app_transport *h)
         }
         const int rc = send_all(h, item->data, item->len);
         if (rc <= 0) {
-            bump_dropped(h); /* 半帧已发出，无法回滚，计一次丢弃 */
+            /* send_all 现在只有"整帧发出"和"判死链"两种结果，不再存在
+             * "半帧丢弃"这种状态，所以这里不需要记 dropped；连接马上会被
+             * 拆掉，队列里剩下的帧跟着作废。 */
             return rc;
         }
         bump_tx(h, item->len);
