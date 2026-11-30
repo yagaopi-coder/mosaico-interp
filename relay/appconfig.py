@@ -26,18 +26,33 @@ SCHEMA = "mosaico-relay/config/1"
 
 # 两种翻译后端。mode 决定这份 endpoint 填到哪一组环境变量上，
 # 而 url/model/key 只有一份——用户不需要理解"本地那套"和"官方那套"的区别。
-MODE_LOCAL = "local"
-MODE_OFFICIAL = "official"
+#
+# 2026-11-30 起默认是官方（DeepSeek）：翻译和识别共用一把 key，装上就能用，
+# 不必先在中继这台机器上架一个模型。本地/自建成了"高级"里的选项。
+MODE_LOCAL = "local"          # 自建 OpenAI 兼容端点（vLLM / SGLang / 公司网关）
+MODE_OFFICIAL = "official"    # DeepSeek 官方 API
+
+# 官方后端的预设值，向导选「DeepSeek 官方」时直接填进去。
+OFFICIAL_PRESET = {
+    "mode": MODE_OFFICIAL,
+    "url": "https://api.deepseek.com/v1/chat/completions",
+    # ⚠️ deepseek-chat / deepseek-reasoner 已经在 2026-07-24 下线并从模型列表移除，
+    # 现在只有 deepseek-flash 和 deepseek-v4-pro。写旧名字会 400。
+    "model": "deepseek-flash",
+    "key": "",
+}
+
+# 自建端点的预设值。默认指向本机 TensorFold（168:8888 那套）。
+CUSTOM_PRESET = {
+    "mode": MODE_LOCAL,
+    "url": "http://127.0.0.1:8888/v1/chat/completions",
+    "model": "Qwen3.8-Flash-Next",
+    "key": "",
+}
 
 DEFAULTS = {
     "schema": SCHEMA,
-    "mt": {
-        "mode": MODE_LOCAL,
-        # 本机 TensorFold / 任何 OpenAI 兼容端点
-        "url": "http://127.0.0.1:8888/v1/chat/completions",
-        "model": "Qwen3.8-Flash-Next",
-        "key": "",
-    },
+    "mt": dict(OFFICIAL_PRESET),
     "asr": {
         # deepseek = 用同一个 DeepSeek key 调官方 ASR（默认，¥0.39/小时，不用装模型）
         # local    = 自己跑 relay/asr_server.py（离线，得装 faster-whisper，能吃术语表）
@@ -49,15 +64,6 @@ DEFAULTS = {
     },
 }
 
-# 官方后端的预设值，向导选「DeepSeek 官方」时直接填进去。
-OFFICIAL_PRESET = {
-    "mode": MODE_OFFICIAL,
-    "url": "https://api.deepseek.com/v1/chat/completions",
-    # ⚠️ deepseek-chat / deepseek-reasoner 已经在 2026-07-24 下线并从模型列表移除，
-    # 现在只有 deepseek-flash 和 deepseek-v4-pro。写旧名字会 400。
-    "model": "deepseek-flash",
-    "key": "",
-}
 
 # 语音识别的预设。key 留空表示"沿用翻译那把"（DeepSeek 是同账号同一个 key）。
 # 顺序就是向导里的显示顺序：DeepSeek 排第一，因为它不用装任何东西，
@@ -141,7 +147,8 @@ def merged(cfg: dict | None = None) -> dict:
     if base["asr"]["provider"] == "deepseek" and not base["asr"]["key"]:
         base["asr"]["key"] = base["mt"]["key"]
     if base["mt"]["mode"] not in (MODE_LOCAL, MODE_OFFICIAL):
-        base["mt"]["mode"] = MODE_LOCAL
+        # 认不出的值退回默认（官方），别退成一个这台机器上未必存在的自建端点
+        base["mt"]["mode"] = DEFAULTS["mt"]["mode"]
     return base
 
 

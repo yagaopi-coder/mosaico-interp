@@ -189,6 +189,20 @@ def mt_endpoint():
     return MT_LOCAL_URL, MT_LOCAL_MODEL, os.environ.get("MOSAICO_MT_KEY", "").strip()
 
 
+# 官方端点的识别特征。抽成模块变量，测试里临时改成 127.0.0.1 就能用假服务端
+# 验请求体，不必真发一次付费请求。
+DS_MT_HOST = "api.deepseek.com"
+
+
+def mt_thinking_wanted():
+    """官方模型要不要开"思考"。默认不要——同传要的是 700 ms 不是 1500 ms。
+
+    单独抽成函数是为了能脱离网络单测：真正决定这一行的是环境变量，
+    而不是端点是否可达。
+    """
+    return os.environ.get("MOSAICO_MT_THINKING", "").strip().lower() in ("1", "true", "yes")
+
+
 # 兼容旧名字：评测脚本一直按 rp.MT_URL / rp.MT_MODEL 取。
 MT_URL = MT_LOCAL_URL
 MT_MODEL = MT_LOCAL_MODEL
@@ -543,6 +557,11 @@ class Translator:
         # 带上会被判成非法字段，所以只在本地后端里加。
         if MT_MODE != "official" and self.url == MT_LOCAL_URL:
             body["chat_template_kwargs"] = {"enable_thinking": False}
+        # DeepSeek 官方**默认开思考**（reasoning_effort=high）。同传场景下这是纯损失：
+        # 2026-11-30 实测一句话 1523 ms（思考 310~396 字，输出 23→154 token），
+        # 关掉后 707 ms、输出 23 token，译文质量没掉。
+        if DS_MT_HOST in (self.url or ""):
+            body["thinking"] = {"type": "enabled" if mt_thinking_wanted() else "disabled"}
         headers = {"Content-Type": "application/json"}
         if self.key:
             headers["Authorization"] = "Bearer " + self.key

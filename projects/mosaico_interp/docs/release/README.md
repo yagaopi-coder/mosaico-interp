@@ -21,14 +21,14 @@
 ┌────────┐   16 kHz PCM    ┌──────────────┐   ┌─────────────────────────┐
 │ 麦克风 │ ──────────────► │ VAD 断句      │──►│ 语音识别：DeepSeek / Groq│
 │        │                 │ 自动增益      │   │   或本地 whisper        │
-│ 屏幕   │ ◄────────────── │ 字幕/音频下发 │◄──│ 翻译：任意 OpenAI 兼容   │
+│ 屏幕   │ ◄────────────── │ 字幕/音频下发 │◄──│ 翻译：DeepSeek / 自建端点 │
 │ 扬声器 │   MP3 + 字幕    └──────────────┘   │ 朗读：edge-tts / piper  │
 └────────┘                                    └─────────────────────────┘
 ```
 
 所以**必须有一台中继 PC**，设备单独是跑不起来的。这台 PC 可以是笔记本，也可以是一台带显卡或统一内存的机器。
 
-但**识别和翻译都不必在本机跑**——两样都能填个 key 走云端，中继只做断句、排队和转发。这一点决定了最低门槛：一台什么模型都没装的笔记本，填两个 key 就能用。
+但**识别和翻译都不必在本机跑**——两样都走同一把 DeepSeek key，中继只做断句、排队和转发。这一点决定了最低门槛：一台什么模型都没装的笔记本，填一个 key 就能用。
 
 ## 跑起来
 
@@ -36,41 +36,35 @@
 
 中继是一个 Python 程序，位于本仓库 `relay/` 目录。先确认依赖装好（`fastapi`/`uvicorn`、`httpx`、`edge-tts`，以及 `ffmpeg` 在 PATH 里）。识别和翻译都走云端时**不需要装任何模型**；只有要用本地识别才额外装 `faster-whisper`。
 
-**第一次启动会弹一个设置窗口**，让你填翻译用哪个模型：
+**第一次启动会弹一个设置窗口，只问一样东西：DeepSeek 的 API Key。**
 
 ```
-翻译用哪个模型？
-  ◉ 本地 / 自建 OpenAI 兼容端点（免密钥或用自己的 key）
-  ○ DeepSeek 官方 API（需要 API key）
+DeepSeek API Key  ••••••••
+翻译和语音识别都用这一把。没有就去 platform.deepseek.com 申请，充 10 元能用很久。
 
-端点地址  http://127.0.0.1:8888/v1/chat/completions
-模型名    Qwen3.8-Flash-Next
-API Key   ••••••••
+☐ 我自己有模型端点（本地模型 / 公司网关 / Groq / 其他）
 
-语音识别用哪个？
-  ◉ DeepSeek 官方（用上面那把 key，¥0.39/小时，推荐）
-  ○ 本地模型（离线，不花钱，但得自己跑 asr_server）
-  ○ Groq（whisper-large-v3-turbo，有免费额度）
-  ○ 其他 OpenAI 兼容端点（硅基流动 / OpenAI / 自建）
+                                  [测试连接] [保存并启动] [取消]
 ```
 
-两个选项的区别只有一处：**地址和模型名填什么**。
+一把 key 同时管翻译和语音识别，粘贴进来点「保存并启动」就能用——**不装模型、不配地址、不管端口**。没有 key 先去 platform.deepseek.com 注册一个，充 10 元够说十几小时。
 
-- 自己搭了 vLLM / SGLang / Ollama / 公司网关：选第一个，把地址换成你的 `/v1/chat/completions`，模型名照抄服务端返回的那个。端点要鉴权就填 key，不用鉴权留空。
-- 直接用 DeepSeek 云端：选第二个，地址和模型名会自动换成官方的，你只需要粘 API key（在 platform.deepseek.com 申请）。
+要是你已经有自己的模型（本机 vLLM / SGLang、公司网关、Groq、硅基流动……），勾上那个复选框，会展开端点地址、模型名、密钥，以及识别端的四个选项。默认路径和自定义路径互不干扰：不勾就完全用官方。
 
-窗口里有个「测试连接」，会真的发一次请求，**端点 / 模型名 / 密钥三项有一个不对都会当场报出来**，省得启动完才发现每句话都翻不出来。
+窗口里有「测试连接」，会真的发一次请求（翻译 1 token、识别 1 秒静音），**key 不对、地址不对、模型名不对都会当场报出来**，省得启动完才发现每句话都翻不出来。
 
-窗口底下还有一节「语音识别用哪个」，四选一（默认第一项）：
+勾了复选框之后，识别端四选一：
 
 | 选择 | 要不要自己装东西 | 花费 |
 | --- | --- | --- |
-| **DeepSeek（默认）** | 不用，沿用上面翻译那把 key | ¥0.39/小时音频（五折价，原价 ¥0.78） |
+| **DeepSeek（默认）** | 不用，沿用同一把 key | ¥0.39/小时音频（五折价，原价 ¥0.78） |
 | 本地模型 | 要，自己跑 `relay/asr_server.py`（装 faster-whisper，首次启动下模型） | 免费，吃本机 CPU/GPU |
 | Groq | 不用，去 console.groq.com 免费申请 key | 有免费额度，够个人用 |
 | 其他 OpenAI 兼容 | 不用 | 看你选的服务商 |
 
-说多少秒就按多少秒计费，一小时对话大约四毛钱；一天聊满一小时，一个月十来块。默认走 DeepSeek 是因为它**不用在中继这台机器上装任何模型**，装完 Python 依赖填个 key 就能用。
+说多少秒就按多少秒计费，一小时对话大约四毛钱；一天聊满一小时，一个月十来块。
+
+翻译按 token 计费，但一句话只有一两百 token，实测一小时连续对话约两三毛钱，比识别的语音费还低一档。同传要的是快，所以官方那条默认**关掉思考模式**（开着会让一句译文多等 0.8 秒、token 多花 7 倍）；想让它想，设 `MOSAICO_MT_THINKING=1`。
 
 中/粤/英/日四种话云端都支持。DeepSeek 那条不给语言参数、靠它自己判，也**不接受术语表**，所以车间专有词的字错率会比本地那条高一点；Groq 和 OpenAI 兼容那条能吃术语表和语言参数，效果更接近本地。实测一段 5～7 秒的话，DeepSeek 转写耗时 0.8～1.1 秒，比本机 whisper-small 快三成左右。
 
@@ -132,7 +126,7 @@ python relay/relay_server.py --port 8780 --pairs "zh:en,zh:ja,zh:yue,yue:zh"
 **Pocket Interpreter** is a two-way speech interpretation terminal for factory floors and inspection sites. The handheld device captures audio, shows bilingual subtitles and plays back the translation; all recognition and translation run on a PC relay in the same LAN.
 
 - Pairs: ZH ⇄ EN, ZH ⇄ JA, ZH → YUE, YUE → ZH.
-- The device runs no models. A relay PC (Python, `relay/relay_server.py`) does VAD, speech recognition (DeepSeek / Groq / any OpenAI-compatible endpoint, or a local faster-whisper server), translation (any OpenAI-compatible endpoint) and text-to-speech.
-- Speech recognition defaults to DeepSeek's hosted ASR (about ¥0.39 per hour of audio), so a fresh relay needs no local model at all. A local whisper backend is still selectable and costs nothing but CPU.
+- The device runs no models. A relay PC (Python, `relay/relay_server.py`) does VAD, speech recognition (DeepSeek / Groq / any OpenAI-compatible endpoint, or a local faster-whisper server), translation (DeepSeek by default, or any OpenAI-compatible endpoint) and text-to-speech.
+- Both translation and speech recognition default to DeepSeek's API, so setup is a single API key and a fresh relay needs no local model at all. Thinking mode is disabled for translation (it would add ~0.8 s and 7x the output tokens per sentence). Local whisper / local LLM backends are still selectable under "I have my own model endpoint".
 - The relay is discovered automatically over UDP broadcast when the compiled-in address is unreachable.
 - Fully offline operation requires replacing the default `edge-tts` backend with a local one such as piper.

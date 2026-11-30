@@ -97,6 +97,10 @@ def test_mt(cfg: dict) -> tuple[bool, str]:
         "max_tokens": 1,
         "stream": False,
     }
+    # 官方接口默认开思考，max_tokens=1 会被推理吃光（正文空）。测试要跟实际
+    # 使用走同一条路，也要省掉那几百个思考 token。
+    if "api.deepseek.com" in mt["url"]:
+        body["thinking"] = {"type": "disabled"}
     try:
         status, payload, cost = _http(mt["url"], body, mt["key"])
     except urllib.error.HTTPError as exc:
@@ -218,6 +222,24 @@ def _asr_preset_of(cfg: dict) -> str:
 
 
 # --------------------------------------------------------------- 图形对话框
+#
+# 版面只有一层：一个 API Key 输入框，其余全部收进「我自己有模型端点」下面。
+# 2026-11-30 之前这里是七个输入框平铺（翻译端点/模型/key + 识别四选一 + 三个
+# 字段），第一次打开的人第一反应是"这软件还要配这么多东西？"。而实际上走
+# DeepSeek 的话，一个 key 就同时够了翻译和识别——把默认路径做成一栏，
+# 把自由度放进折叠区，两种人都不用为对方的存在付代价。
+
+def _needs_advanced(cfg: dict) -> bool:
+    """默认就是 DeepSeek 官方 + DeepSeek 识别；只有真改过端点才展开高级区。
+
+    这样老用户（比如厂里那台配了本地 vLLM 的）重开向导能直接看到自己填的值，
+    不用先点开折叠区再确认一遍有没有被改掉。
+    """
+    mt, asr = cfg["mt"], cfg["asr"]
+    return not (mt["mode"] == appconfig.MODE_OFFICIAL
+                and "api.deepseek.com" in mt["url"]
+                and asr["provider"] == "deepseek")
+
 
 def _run_gui(cfg: dict) -> dict | None:
     import tkinter as tk
@@ -225,6 +247,7 @@ def _run_gui(cfg: dict) -> dict | None:
 
     mt = cfg["mt"]
     state = {"result": None, "busy": False}
+    official_mt = "api.deepseek.com" in mt["url"]
 
     root = tk.Tk()
     root.title("随声译 · 首次运行设置")
@@ -239,85 +262,117 @@ def _run_gui(cfg: dict) -> dict | None:
     frm.columnconfigure(1, weight=1)
     frm.columnconfigure(2, weight=1)
 
-    # ---- 翻译 ----
-    ttk.Label(frm, text="翻译用哪个模型？", font=("", 11, "bold")).grid(
-        row=0, column=0, columnspan=3, sticky="w")
-    mode = tk.StringVar(value=mt["mode"])
-    ttk.Radiobutton(frm, text="本地 / 自建 OpenAI 兼容端点", variable=mode,
-                    value=appconfig.MODE_LOCAL).grid(row=1, column=0, columnspan=3, sticky="w")
-    ttk.Radiobutton(frm, text="DeepSeek 官方 API", variable=mode,
-                    value=appconfig.MODE_OFFICIAL).grid(row=2, column=0, columnspan=3, sticky="w")
+    # ---- 唯一必填项 ----
+    ttk.Label(frm, text="DeepSeek API Key", font=("", 11, "bold")).grid(
+        row=0, column=0, sticky="e", padx=(0, 8))
+    key_var = tk.StringVar(value=mt["key"] if official_mt else "")
+    key_entry = ttk.Entry(frm, textvariable=key_var, width=52, show="•")
+    key_entry.grid(row=0, column=1, columnspan=2, sticky="we")
 
-    def field(row: int, label: str, value: str, show: str | None = None):
-        ttk.Label(frm, text=label).grid(row=row, column=0, sticky="e", padx=(0, 8), pady=3)
+    ttk.Label(frm, text="翻译和语音识别都用这一把。没有就去 platform.deepseek.com 申请，"
+                        "充 10 元能用很久。",
+              foreground="#666", wraplength=470, justify="left").grid(
+        row=1, column=0, columnspan=3, sticky="w", pady=(2, 10))
+
+    adv_on = tk.BooleanVar(value=_needs_advanced(cfg))
+    ttk.Checkbutton(frm, text="我自己有模型端点（本地模型 / 公司网关 / Groq / 其他）",
+                    variable=adv_on).grid(row=2, column=0, columnspan=3, sticky="w")
+
+    adv = ttk.Frame(frm)
+    adv.grid(row=3, column=0, columnspan=3, sticky="we", pady=(8, 0))
+    adv.columnconfigure(1, weight=1)
+    adv.columnconfigure(2, weight=1)
+
+    def field(parent, row: int, label: str, value: str, show: str | None = None):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="e",
+                                           padx=(0, 8), pady=2)
         var = tk.StringVar(value=value)
-        entry = ttk.Entry(frm, textvariable=var, width=52, show=show or "")
-        entry.grid(row=row, column=1, columnspan=2, sticky="we", pady=3)
+        entry = ttk.Entry(parent, textvariable=var, width=48, show=show or "")
+        entry.grid(row=row, column=1, columnspan=2, sticky="we", pady=2)
         return var, entry
 
-    url_var, url_entry = field(3, "端点地址", mt["url"])
-    model_var, _model_entry = field(4, "模型名", mt["model"])
-    key_var, key_entry = field(5, "API Key", mt["key"], show="•")
+    # ---- 高级：翻译 ----
+    ttk.Label(adv, text="翻译用它", font=("", 10, "bold")).grid(
+        row=0, column=0, columnspan=3, sticky="w")
+    mode = tk.StringVar(value=mt["mode"])
+    ttk.Radiobutton(adv, text="DeepSeek 官方", variable=mode,
+                    value=appconfig.MODE_OFFICIAL).grid(row=1, column=0, columnspan=3, sticky="w")
+    ttk.Radiobutton(adv, text="其他 OpenAI 兼容端点（vLLM / SGLang / 公司网关）",
+                    variable=mode, value=appconfig.MODE_LOCAL).grid(
+        row=2, column=0, columnspan=3, sticky="w")
+    url_var, url_entry = field(adv, 3, "端点地址", mt["url"])
+    model_var, _model_entry = field(adv, 4, "模型名", mt["model"])
+    adv_key_var, _adv_key_entry = field(
+        adv, 5, "端点 Key", "" if official_mt else mt["key"], show="•")
 
-    ttk.Separator(frm, orient="horizontal").grid(
-        row=6, column=0, columnspan=3, sticky="we", pady=(10, 8))
+    ttk.Separator(adv, orient="horizontal").grid(
+        row=6, column=0, columnspan=3, sticky="we", pady=(8, 6))
 
-    # ---- 语音识别 ----
-    ttk.Label(frm, text="语音识别用哪个？", font=("", 11, "bold")).grid(
+    # ---- 高级：语音识别 ----
+    ttk.Label(adv, text="语音识别用它", font=("", 10, "bold")).grid(
         row=7, column=0, columnspan=3, sticky="w")
-    asr_key = tk.StringVar(value=_asr_preset_of(cfg))
-    asr_radios = {}
-    # 单列整行。四个选项的文案都很长，两列排会挤在标签列里被截断
-    # （标签列只有"端点地址"那么宽）。顺序由 appconfig.ASR_ORDER 定，
-    # DeepSeek 排第一（默认值也指向它）。
+    asr_choice = tk.StringVar(value=_asr_preset_of(cfg))
+    # 单列整行：四个选项的文案都很长，两列排会挤在标签列里被截断。
+    # 顺序由 appconfig.ASR_ORDER 定，DeepSeek 排第一（默认值也指向它）。
     for index, name in enumerate(appconfig.ASR_ORDER):
-        preset = appconfig.ASR_PRESETS[name]
-        radio = ttk.Radiobutton(frm, text=preset["label"], variable=asr_key, value=name)
-        radio.grid(row=8 + index, column=0, columnspan=3, sticky="w")
-        asr_radios[name] = radio
+        ttk.Radiobutton(adv, text=appconfig.ASR_PRESETS[name]["label"],
+                        variable=asr_choice, value=name).grid(
+            row=8 + index, column=0, columnspan=3, sticky="w")
 
-    asr_url_var, asr_url_entry = field(12, "ASR 地址", cfg["asr"]["url"])
-    asr_model_var, asr_model_entry = field(13, "ASR 模型", cfg["asr"]["model"])
-    asr_k_var, asr_k_entry = field(14, "ASR Key", cfg["asr"]["key"], show="•")
+    asr_url_var, asr_url_entry = field(adv, 12, "ASR 地址", cfg["asr"]["url"])
+    asr_model_var, asr_model_entry = field(adv, 13, "ASR 模型", cfg["asr"]["model"])
+    asr_k_var, asr_k_entry = field(adv, 14, "ASR Key", cfg["asr"]["key"], show="•")
 
-    note = ttk.Label(frm, text="", foreground="#666", wraplength=470, justify="left")
-    note.grid(row=15, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    note = ttk.Label(adv, text="", foreground="#666", wraplength=460, justify="left")
+    note.grid(row=15, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
     status = ttk.Label(frm, text="", wraplength=470, justify="left")
-    status.grid(row=16, column=0, columnspan=3, sticky="w", pady=(6, 2))
+    # 状态行平时是空的，别让它在折叠态里占出一大块空白
+    status.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     def collect() -> dict:
-        provider = appconfig.ASR_PRESETS[asr_key.get()]["provider"]
-        key = asr_k_var.get().strip()
-        if asr_key.get() == "deepseek":
-            # DeepSeek 的 ASR 和翻译是同一个账号同一把 key，不必让用户填两遍
-            key = key_var.get().strip()
+        top_key = key_var.get().strip()
+        if not adv_on.get():
+            # 默认路径：一个 key 同时喂翻译和识别，端点和模型都是官方值。
+            return {
+                "schema": appconfig.SCHEMA,
+                "mt": {"mode": appconfig.MODE_OFFICIAL,
+                       "url": appconfig.OFFICIAL_PRESET["url"],
+                       "model": appconfig.OFFICIAL_PRESET["model"],
+                       "key": top_key},
+                "asr": {"provider": appconfig.ASR_PRESETS["deepseek"]["provider"],
+                        "url": appconfig.ASR_PRESETS["deepseek"]["url"],
+                        "model": "", "key": top_key},
+            }
+        provider = appconfig.ASR_PRESETS[asr_choice.get()]["provider"]
+        asr_key = asr_k_var.get().strip()
+        if asr_choice.get() == "deepseek":
+            # 同一把 key：高级区里填了就用它，没填就退回最上面那个输入框
+            asr_key = adv_key_var.get().strip() or key_var.get().strip()
         return {
             "schema": appconfig.SCHEMA,
             "mt": {"mode": mode.get(), "url": url_var.get().strip(),
-                   "model": model_var.get().strip(), "key": key_var.get().strip()},
+                   "model": model_var.get().strip(), "key": adv_key_var.get().strip()},
             "asr": {"provider": provider, "url": asr_url_var.get().strip(),
-                    "model": asr_model_var.get().strip(), "key": key},
+                    "model": asr_model_var.get().strip(), "key": asr_key},
         }
 
     def apply_mt_preset(*_):
-        if mode.get() == appconfig.MODE_OFFICIAL:
-            url_var.set(appconfig.OFFICIAL_PRESET["url"])
-            model_var.set(appconfig.OFFICIAL_PRESET["model"])
-        else:
-            url_var.set(appconfig.DEFAULTS["mt"]["url"])
-            model_var.set(appconfig.DEFAULTS["mt"]["model"])
+        preset = (appconfig.OFFICIAL_PRESET if mode.get() == appconfig.MODE_OFFICIAL
+                  else appconfig.CUSTOM_PRESET)
+        url_var.set(preset["url"])
+        model_var.set(preset["model"])
         refresh_asr()
 
     def apply_asr_preset(*_):
-        preset = appconfig.ASR_PRESETS[asr_key.get()]
+        preset = appconfig.ASR_PRESETS[asr_choice.get()]
         asr_url_var.set(preset["url"])
         asr_model_var.set(preset["model"])
         refresh_asr()
 
     def refresh_asr():
         """按当前选择把不相关的输入框置灰，别让人对着空框猜要填什么。"""
-        choice = asr_key.get()
+        choice = asr_choice.get()
         local = choice == "local"
         # 本地模式模型名没意义；DeepSeek 不吃模型名和自定义 key
         for widget, enabled in ((asr_model_entry, not local and choice != "deepseek"),
@@ -328,8 +383,8 @@ def _run_gui(cfg: dict) -> dict | None:
             note.configure(text="本地识别要在中继这台机器上跑 relay/asr_server.py"
                                 "（需要 faster-whisper，第一次启动会下模型）。")
         elif choice == "deepseek":
-            note.configure(text="沿用上面翻译填的那把 key，不需要再填一次。"
-                                "按音频时长计费，折后 ¥0.39/小时（1 小时约 4 毛）。"
+            note.configure(text="沿用上面那把 key，不需要再填一次。"
+                                "按音频时长计费，折后 ¥0.39/小时。"
                                 "官方接口不收提示词，车间术语表对它无效。")
         elif choice == "groq":
             note.configure(text="在 console.groq.com 免费申请 key，有每日额度上限。")
@@ -337,9 +392,18 @@ def _run_gui(cfg: dict) -> dict | None:
             note.configure(text="填任意 OpenAI 兼容的 /audio/transcriptions 地址，"
                                 "例如硅基流动或自建 whisper 服务。")
 
+    def toggle_advanced(*_):
+        if adv_on.get():
+            adv.grid()
+            refresh_asr()
+        else:
+            adv.grid_remove()
+
     mode.trace_add("write", apply_mt_preset)
-    asr_key.trace_add("write", apply_asr_preset)
+    asr_choice.trace_add("write", apply_asr_preset)
+    adv_on.trace_add("write", toggle_advanced)
     refresh_asr()
+    toggle_advanced()
 
     def report(ok: bool, message: str) -> None:
         status.configure(text=("✔ " if ok else "✘ ") + message,
@@ -367,6 +431,16 @@ def _run_gui(cfg: dict) -> dict | None:
 
     def do_save() -> None:
         snapshot = collect()
+        if not adv_on.get():
+            if not snapshot["mt"]["key"]:
+                messagebox.showerror("缺 API Key",
+                                     "粘贴 DeepSeek 的 API Key 就能用了。\n"
+                                     "没有账号就先在 platform.deepseek.com 申请一个。")
+                key_entry.focus_set()
+                return
+            state["result"] = snapshot
+            root.destroy()
+            return
         if not snapshot["mt"]["url"].startswith(("http://", "https://")):
             messagebox.showerror("地址不对", "端点地址要以 http:// 或 https:// 开头")
             return
@@ -381,8 +455,8 @@ def _run_gui(cfg: dict) -> dict | None:
         if not asr["url"].startswith(("http://", "https://")):
             messagebox.showerror("ASR 地址不对", "识别地址要以 http:// 或 https:// 开头")
             return
-        if asr["provider"] != "local" and not asr["key"]:
-            messagebox.showerror("缺识别 Key", "云端识别要填 key")
+        if asr["provider"] not in ("local", "deepseek") and not asr["key"]:
+            messagebox.showerror("缺识别 Key", "这个识别服务要填 key")
             return
         state["result"] = snapshot
         root.destroy()
@@ -392,14 +466,14 @@ def _run_gui(cfg: dict) -> dict | None:
         root.destroy()
 
     buttons = ttk.Frame(frm)
-    buttons.grid(row=17, column=0, columnspan=3, sticky="e", pady=(10, 0))
+    buttons.grid(row=5, column=0, columnspan=3, sticky="e", pady=(8, 0))
     test_btn = ttk.Button(buttons, text="测试连接", command=do_test)
     test_btn.grid(row=0, column=0, padx=6)
     save_btn = ttk.Button(buttons, text="保存并启动", command=do_save)
     save_btn.grid(row=0, column=1, padx=6)
     ttk.Button(buttons, text="取消", command=do_cancel).grid(row=0, column=2)
 
-    url_entry.focus_set()
+    key_entry.focus_set()
     root.bind("<Return>", lambda _e: do_save())
     root.bind("<Escape>", lambda _e: do_cancel())
     root.mainloop()
@@ -418,20 +492,36 @@ def _ask(prompt: str, default: str) -> str:
 
 
 def _run_console(cfg: dict) -> dict | None:
+    """没有图形界面时的兜底。默认路径同样只问一把 key。"""
     mt = cfg["mt"]
     print("\n=== 随声译 · 首次运行设置 ===")
+    print("翻译和语音识别都走 DeepSeek，只要一把 API Key。")
+    # getpass 不回显：终端历史里留一个 key 是最常见的事故来源
+    key = getpass.getpass("DeepSeek API Key（输入时不显示）: ").strip()
+    want_adv = _ask("要用自己的模型端点吗？(y/N)",
+                    "y" if _needs_advanced(cfg) else "n").lower()
+
+    if not want_adv.startswith("y"):
+        snapshot = {
+            "schema": appconfig.SCHEMA,
+            "mt": dict(appconfig.OFFICIAL_PRESET, key=key),
+            "asr": {"provider": appconfig.ASR_PRESETS["deepseek"]["provider"],
+                    "url": appconfig.ASR_PRESETS["deepseek"]["url"],
+                    "model": "", "key": key},
+        }
+        return _confirm(snapshot)
+
     print("翻译：1) 本地 / 自建 OpenAI 兼容端点   2) DeepSeek 官方 API")
     choice = _ask("选哪个", "2" if mt["mode"] == appconfig.MODE_OFFICIAL else "1")
-    preset = appconfig.OFFICIAL_PRESET if choice.strip() == "2" else appconfig.DEFAULTS["mt"]
+    preset = (appconfig.OFFICIAL_PRESET if choice.strip() == "2"
+              else appconfig.CUSTOM_PRESET)
     mode = preset["mode"]
 
     url = _ask("端点地址", preset["url"])
     model = _ask("模型名", preset["model"])
-    if mode == appconfig.MODE_OFFICIAL:
-        # getpass 不回显：终端历史里留一个 key 是最常见的事故来源
-        key = getpass.getpass("API Key（输入时不显示）: ").strip()
-    else:
-        key = getpass.getpass("API Key（端点免鉴权就直接回车）: ").strip()
+    # 直接回车就沿用刚才那把 key（官方端点通常就是同一个 key）
+    typed = getpass.getpass("端点 Key（回车沿用上面那把）: ").strip()
+    mt_key = typed or key
 
     # 菜单直接从预设表生成，免得以后加一档要改两处（还会忘）。
     # 文案取全名括号前那半截，控制台一行放得下。
@@ -453,16 +543,20 @@ def _run_console(cfg: dict) -> dict | None:
     asr_provider = asr_preset["provider"]
     asr_key = ""
     if asr_provider == "deepseek":
-        asr_key = key
+        asr_key = mt_key or key
     elif asr_provider != "local":
         asr_key = getpass.getpass("ASR Key（输入时不显示）: ").strip()
 
-    snapshot = {
+    return _confirm({
         "schema": appconfig.SCHEMA,
-        "mt": {"mode": mode, "url": url, "model": model, "key": key},
+        "mt": {"mode": mode, "url": url, "model": model, "key": mt_key},
         "asr": {"provider": asr_provider, "url": asr_url,
                 "model": asr_model, "key": asr_key},
-    }
+    })
+
+
+def _confirm(snapshot: dict) -> dict | None:
+    """真发一次请求验证；不通就让用户决定要不要照样存。"""
     ok_mt, msg_mt = test_mt(snapshot)
     ok_asr, msg_asr = test_asr(snapshot)
     print(f"  翻译：{'OK' if ok_mt else '失败'} - {msg_mt}")
