@@ -98,6 +98,16 @@ LONG_SEG_S = float(os.environ.get("ASR_LONG_SEG", "6.0"))
 # 「主軸回転数と送り量を工程表どおりに設定します」被当成背稿丢掉了
 # （2026-11-30 实测，真话被误杀）。中文词表回声的公共串是 11~13 字，10 仍抓得住。
 PROMPT_ECHO_RUN = int(os.environ.get("ASR_PROMPT_ECHO_RUN", "10"))
+# 公共串必须占输出的这个比例以上才算回声。
+#
+# 只看"撞了多长"是错的，它不管这段长串在整句里占多大份额。2026-12-01 实测：
+#   ref  この図面の寸法は公差の範囲に入っていますが、タップ穴の位置が少しずれて
+#        いるので、削り直してから検査に出してください。   （9.86 s 真话）
+# 与提示词里的「削り直してから検査に出します」撞了 11 个字（阈值 10），
+# 整句被判 prompt_echo 丢掉，接口返回 text="" —— 用户听到的就是"日语没翻译"。
+# 但这 11 个字只占全句 20%：真话是在某个短语上和提示词重合，回声是**整段**在抄。
+# 加上覆盖率后，中文词表回声（公共串 11~13 字 / 整句 12~16 字 = 0.8~1.0）照样拦得住。
+PROMPT_ECHO_COVER = float(os.environ.get("ASR_PROMPT_ECHO_COVER", "0.5"))
 # 术语堆判定：文本里 ≥85% 的字来自提示词术语、且命中 ≥3 个，判为回声。
 # 用有标准答案的合成语音实测，真人说话的术语密度在 0.15~0.5 之间。
 TERM_DENSITY = float(os.environ.get("ASR_TERM_DENSITY", "0.85"))
@@ -263,7 +273,33 @@ def _term_stats(text, prompt):
     return dens, len(hit), reps
 
 
-def _why_drop(text, prompt, max_ns, dur):
+def _lang_mismatch(text, language):
+    """这门语言不该整句吐出别的文字。
+
+    2026-12-01 实测：粤语一段 5 s 的「听日下昼三点前要出货，你哋执好啲纸箱…」，
+    whisper small 直接吐成英文——`明天, 3 p.m., you have to take some painkillers,
+    and check if there is any go to the毛刺.` `_script_ok` 抓不到它，因为那条
+    判据对 ASCII 一律放过（`if c.isascii(): continue`），一整句英文等于没有任何
+    越界字形。这种段播出去就是"设备说了没人说过的话"，是同传里最伤信任的失败。
+
+    判据：非英文语言下，拉丁字母多于汉字/假名就算语言判歪了。留 6 个字的下限，
+    免得「OK」「VMC850」这类正常夹杂被误杀。
+    """
+    if language in ("en", "", "auto", None):
+        return False
+    cjk = lat = 0
+    for c in text:
+        o = ord(c)
+        if (0x4E00 <= o <= 0x9FFF       # 汉字
+                or 0x3040 <= o <= 0x30FF  # 假名
+                or 0xAC00 <= o <= 0xD7AF):  # 谚文
+            cjk += 1
+        elif c.isascii() and c.isalpha():
+            lat += 1
+    return (cjk + lat) >= 6 and lat > cjk
+
+
+def _why_drop(text, prompt, max_ns, dur, language=None):
     """这段文本该不该整段丢掉，返回原因（空串=保留）。
 
     宁可丢掉一整段，也不能让设备念出一句谁都没说过的话——那是同传里最伤
@@ -279,19 +315,21 @@ def _why_drop(text, prompt, max_ns, dur):
             return "hallucination"
     if not _script_ok(text):
         return "script"
+    if _lang_mismatch(text, language):
+        return "lang_mismatch"
     # 背稿判定。**不能靠 no_speech_prob**：2026-11-30 用 25 段真实录音实测，
     # 挂了提示词的无语音段 no_speech_prob 是 0.00（提示词把模型带得"确信有语音"），
     # 原来那条 `dur>=6 且 ns>=0.45` 的条件一段都没拦住。改用公共子串：
     # 回声会把提示词原样抄回来，连续撞 PROMPT_ECHO_RUN 个字；真人说话撞不出这么长。
     if prompt:
-        run = _longest_run(_norm(text), _norm(prompt))
-        if run >= PROMPT_ECHO_RUN:
+        body = _norm(text)
+        run = _longest_run(body, _norm(prompt))
+        if run >= PROMPT_ECHO_RUN and run >= PROMPT_ECHO_COVER * len(body):
             return "prompt_echo"
         # 术语堆：词序被打乱时公共子串抓不到（「车床, 铣床, 车床, 铣床」最长只连
         # 2 个字），但密度会露馅。留着长度下限，免得「焊接」「打磨」这种两三个字
         # 的正常短句被误判。
         dens, cnt, reps = _term_stats(text, prompt)
-        body = _norm(text)
         if dens >= TERM_DENSITY and cnt >= 3 and len(body) >= 10:
             return "prompt_echo"
         # 术语被**重复**倒出来：模型没听到内容时会把词表里的词循环吐，
@@ -392,7 +430,7 @@ async def asr(
             parts.append(seg.text)
             max_ns = max(max_ns, seg.no_speech_prob)
         text = "".join(parts).strip()
-        drop = _why_drop(text, prompt, max_ns, info.duration)
+        drop = _why_drop(text, prompt, max_ns, info.duration, language)
         if drop:
             text = ""
     finally:

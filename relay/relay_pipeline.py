@@ -32,6 +32,18 @@ FRAME_BYTES = SR * 2 * FRAME_MS // 1000  # 1280 B = 40 ms 单声道 s16le
 # 字错率 8.9%，base 19% 左右，代价是 6 s 音频多花约 0.8 s，值得。
 # 8901 仍留着 base，做速度和退化对照。
 ASR_URL = os.environ.get("MOSAICO_ASR_URL", "http://127.0.0.1:8902/asr")
+# 高精度 ASR 端点（medium）。只为粤语准备。
+#
+# 2026-12-01 用 edge 合成带标准答案的长句实测（3 条日语 + 3 条粤语，各跑两轮，
+# 第二轮取值）：
+#      日语  small  字错率  9.0%  1.5 s   medium 7.3%  3.5 s   ← 换模型不划算
+#      粤语  small  字错率 60~63% 2.0 s   medium 31.4% 3.7 s   ← 错字直接减半
+# 日语 small 已经够（而且 medium 反而稳定把「公差」听成「交差」，靠 TERM_FIX 兜）；
+# 粤语是新模型唯一真正的收益点，所以只给 yue 这个源语言用 8901。
+ASR_URL_HI = os.environ.get("MOSAICO_ASR_URL_HI", "http://127.0.0.1:8901/asr")
+# 哪些**源语言**走高精度端点。别拿语言对来判：`zh:yue`（普→粤）的 ASR 侧说的是
+# 普通话，small 就够；只有 `yue:zh`（粤→普）的 ASR 侧是粤语，才需要 medium。
+ASR_HI_SRC = {"yue"}
 MT_URL = "http://127.0.0.1:8888/v1/chat/completions"
 MT_MODEL = "Qwen3.8-Flash-Next"
 
@@ -86,6 +98,18 @@ TERM_FIX = (
     # 挂了提示词也一样。中文里"交差"几乎不出现，合并处理没有副作用。
     ("交差", "公差"),
     ("至简", "质检"),
+    # 以下是**粤语**方向真机 dump 里的错字。粤语是三种语言里最差的一门：
+    # whisper 按 zh 转写会把粤语口语归一化成普通话书面语，同时把术语按粤语读音
+    # 找同音字，于是「螺纹孔」出来是「攞文孔」/「鴦銘孔」，「图纸」「公差」「交期」
+    # 出来是「陶纸」「工叉」「胶期」。这几条和上面的中文条目同一个道理——
+    # 错的写法在车间语境里不可能是别的意思，才敢盲替。
+    ("鸯铭孔", "螺纹孔"),
+    ("鸯名孔", "螺纹孔"),
+    ("攞文孔", "螺纹孔"),
+    ("罗问孔", "螺纹孔"),
+    ("陶纸", "图纸"),
+    ("工叉", "公差"),
+    ("胶期", "交期"),
 )
 
 
@@ -200,8 +224,10 @@ def mp3_to_pcm16k(mp3):
 # ---------------------------------------------------------------- ASR
 
 class AsrClient:
-    def __init__(self, url=ASR_URL):
+    def __init__(self, url=ASR_URL, url_hi=ASR_URL_HI):
         self.url = url
+        # 不给就退回同一个端点，行为与从前完全一致（不会因为配漏了个地址就崩）
+        self.url_hi = url_hi or url
         # whisper 对普通话经常输出繁体（"這個間的交期"）。翻译不在乎，但屏显在乎，
         # 所以统一转简体。t2s 是纯映射表，一句话不到 1 ms。
         self._t2s = None
@@ -217,7 +243,7 @@ class AsrClient:
         return self._t2s.convert(text) if self._t2s else text
 
     def transcribe(self, pcm, lang_hint="auto", prompt="", hint="", prompt_lang="zh",
-                   prompts=None):
+                   prompts=None, hi=False):
         """lang_hint='auto' 时由服务端先用 tiny 判语言，再用 small 显式转写。
 
         hint 只在判定置信度太低（极短句/噪声）时兜底，一般填上一句的语言。
@@ -225,7 +251,11 @@ class AsrClient:
         整张表一起发，服务端判完语言再挑对应那份。加日语后必须有这条路——早先
         固定只发中文提示词，是靠"判出别的语言就丢掉"兜住的，日语永远挂不上自己
         的提示词，实测「公差」会被听成「考察」。
+
+        hi=True 改用高精度端点（medium）。只在**源语言确定为粤语**时用，
+        中/日/英一律走 small：那边 medium 换来的 1.7 个百分点不值 2 s 延迟。
         """
+        url = self.url_hi if hi else self.url
         t0 = time.monotonic()
         boundary = "----mosaicoasr"
         head = (
@@ -245,7 +275,7 @@ class AsrClient:
         ).encode()
         body = head + wrap_wav(pcm) + f"\r\n--{boundary}--\r\n".encode()
         req = urllib.request.Request(
-            self.url, data=body,
+            url, data=body,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -605,7 +635,8 @@ class Interpreter:
                                       hint=self.last_lang)
         else:
             asr = self.asr.transcribe(pcm, LANGS[self.fixed_src]["asr"],
-                                      ASR_PROMPT.get(self.fixed_src, ""))
+                                      ASR_PROMPT.get(self.fixed_src, ""),
+                                      hi=self.fixed_src in ASR_HI_SRC)
         src_text = asr["text"]
         if not src_text:
             if emit:
