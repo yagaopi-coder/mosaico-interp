@@ -38,11 +38,14 @@
       "y": 42,
       "w": 100,
       "h": 22,
-      "text": "M1",
+      "text": "中/英",
       "text_align": "right",
-      "font_size": 15,
-      "fg_color": "#6E7A8A",
-      "font": "fonts/DejaVuSans-Bold.ttf"
+      "fg_color": "#7FD1FF",
+      "font": "fonts/NotoSansSC-Regular.subset.ttf",
+      "name": "pair_val",
+      "bind": "pair_val",
+      "font_charset_file": "fonts/zh_charset.txt",
+      "font_size": 18
     },
     {
       "type": "container",

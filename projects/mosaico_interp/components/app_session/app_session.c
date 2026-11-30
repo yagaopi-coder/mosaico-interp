@@ -16,6 +16,10 @@ struct app_session {
     app_session_subtitle_t  sub;
     int64_t                 stamp_us;
     uint32_t                segments;
+    /* ---- 语言对：中继在 hello_ack 里下发一张可选表，设备按它做菜单 ---- */
+    char                    pairs[APP_SESSION_PAIRS_MAX][APP_SESSION_PAIR_ID_MAX];
+    uint8_t                 pair_count;
+    uint8_t                 pair_idx;
 };
 
 /* 在一层扁平 JSON 里找 "key" 后面的值起点。
@@ -194,6 +198,102 @@ esp_err_t app_session_create(app_session_handle_t *out_handle)
     return ESP_OK;
 }
 
+/* ---- 语言对 -------------------------------------------------------- */
+
+/* id 到屏显标签的映射。为什么在设备侧翻译而不是让中继发标签：
+ * 一个 id（"zh:ja"）只有 5 字节，发标签要多一倍流量，而且中继那边哪天改文案，
+ * 设备就得跟着改字库。表里没有的 id 就原样显示，最多难看，不会空白。 */
+static const char *pair_display(const char *id)
+{
+    if (strcmp(id, "zh:en") == 0) {
+        return "中/英";
+    }
+    if (strcmp(id, "zh:ja") == 0) {
+        return "中/日";
+    }
+    if (strcmp(id, "zh:yue") == 0) {
+        return "普/粤";
+    }
+    return id;
+}
+
+/* 在 pairs 数组里找 id 的下标；找不到返回 -1。 */
+static int pair_index(const struct app_session *s, const char *id)
+{
+    for (uint8_t i = 0; i < s->pair_count; i++) {
+        if (strcmp(s->pairs[i], id) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* hello_ack 里解析 "pairs":["zh:en","zh:ja"] 与 "pair":"zh:en"。 */
+static void parse_hello(struct app_session *s, const char *json)
+{
+    char ids[APP_SESSION_PAIRS_MAX][APP_SESSION_PAIR_ID_MAX];
+    uint8_t n = 0;
+
+    const char *p = find_value(json, "pairs");
+    if (p && *p == '[') {
+        p++;
+        while (*p != '\0' && n < APP_SESSION_PAIRS_MAX) {
+            while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n') {
+                p++;
+            }
+            if (*p != '"') {
+                break;
+            }
+            copy_json_string(p, ids[n], sizeof(ids[n]));
+            const char *close = strchr(p + 1, '"'); /* id 是纯 ASCII，没有转义 */
+            if (!close) {
+                break;
+            }
+            if (ids[n][0] != '\0') {
+                n++;
+            }
+            p = close + 1;
+        }
+    }
+
+    char cur[APP_SESSION_PAIR_ID_MAX];
+    copy_json_string(find_value(json, "pair"), cur, sizeof(cur));
+
+    int idx = 0;
+    if (cur[0] != '\0') {
+        for (uint8_t i = 0; i < n; i++) {
+            if (strcmp(ids[i], cur) == 0) {
+                idx = (int)i;
+                break;
+            }
+        }
+    }
+
+    taskENTER_CRITICAL(&s->mux);
+    if (n > 0) {
+        memcpy(s->pairs, ids, sizeof(s->pairs));
+        s->pair_count = n;
+    }
+    s->pair_idx = (uint8_t)idx;
+    taskEXIT_CRITICAL(&s->mux);
+}
+
+/* pair_ack 里解析 "pair":"zh:ja"：设备是乐观切换，这里把下标纠正到中继实际生效的那个。 */
+static void apply_pair_ack(struct app_session *s, const char *json)
+{
+    char cur[APP_SESSION_PAIR_ID_MAX];
+    copy_json_string(find_value(json, "pair"), cur, sizeof(cur));
+    if (cur[0] == '\0') {
+        return;
+    }
+    taskENTER_CRITICAL(&s->mux);
+    const int idx = pair_index(s, cur);
+    if (idx >= 0) {
+        s->pair_idx = (uint8_t)idx;
+    }
+    taskEXIT_CRITICAL(&s->mux);
+}
+
 void app_session_on_event(void *ctx, const char *json, uint32_t bytes)
 {
     (void)bytes; /* 事件已由链路层补 NUL，按 C 字符串处理 */
@@ -202,8 +302,19 @@ void app_session_on_event(void *ctx, const char *json, uint32_t bytes)
         return;
     }
     const char *kind = find_value(json, "t");
-    if (!kind || strncmp(kind, "\"mt\"", 4) != 0) {
-        return; /* hello_ack / status / error 都不影响字幕 */
+    if (!kind) {
+        return;
+    }
+    if (strncmp(kind, "\"hello_ack\"", 11) == 0) {
+        parse_hello(s, json);
+        return;
+    }
+    if (strncmp(kind, "\"pair_ack\"", 10) == 0) {
+        apply_pair_ack(s, json);
+        return;
+    }
+    if (strncmp(kind, "\"mt\"", 4) != 0) {
+        return; /* status / error / empty 都不影响字幕 */
     }
 
     char src[APP_SESSION_SRC_MAX];
@@ -241,6 +352,50 @@ esp_err_t app_session_read_subtitle(app_session_handle_t handle, app_session_sub
     } else {
         out->age_ms = 0;
     }
+    return ESP_OK;
+}
+
+esp_err_t app_session_pair_label(app_session_handle_t handle, char *out, size_t cap)
+{
+    if (!handle || !out || cap < 2) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out[0] = '\0';
+    char id[APP_SESSION_PAIR_ID_MAX];
+    taskENTER_CRITICAL(&handle->mux);
+    const bool have = handle->pair_count > 0;
+    if (have) {
+        memcpy(id, handle->pairs[handle->pair_idx], sizeof(id));
+    }
+    taskEXIT_CRITICAL(&handle->mux);
+    if (!have) {
+        return ESP_OK;
+    }
+    const char *label = pair_display(id);
+    size_t i = 0;
+    while (label[i] != '\0' && i + 1 < cap) { /* 标签都是短 ASCII/CJK，按字节拷 */
+        out[i] = label[i];
+        i++;
+    }
+    out[i] = '\0';
+    return ESP_OK;
+}
+
+esp_err_t app_session_cycle_pair(app_session_handle_t handle, char *out, size_t cap)
+{
+    if (!handle || !out || cap < APP_SESSION_PAIR_ID_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out[0] = '\0';
+    taskENTER_CRITICAL(&handle->mux);
+    if (handle->pair_count < 2) {
+        /* 只有一个（或没有）语言对：没什么可切的，别假装切成功 */
+        taskEXIT_CRITICAL(&handle->mux);
+        return ESP_ERR_INVALID_STATE;
+    }
+    handle->pair_idx = (uint8_t)((handle->pair_idx + 1) % handle->pair_count);
+    memcpy(out, handle->pairs[handle->pair_idx], APP_SESSION_PAIR_ID_MAX);
+    taskEXIT_CRITICAL(&handle->mux);
     return ESP_OK;
 }
 

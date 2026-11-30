@@ -105,12 +105,19 @@ class Session(threading.Thread):
         self.conn = conn
         self.addr = addr
         self.mode = opts.mode
-        self.src_lang = getattr(opts, "src_lang", "zh")
-        self.dst_lang = getattr(opts, "dst_lang", "en")
         # 当前语言对（"zh:ja"）。设备可以发 set_pair 随时换，所以它属于会话状态，
         # 不是进程级常量。
         self.pair = getattr(opts, "pair", DEFAULT_PAIR)
         self.pairs = getattr(opts, "pairs_available", []) or [self.pair]
+        # lang.from/to 必须跟语言对一致。用 `--src-lang auto` 启动时 args 里还留着
+        # "auto"，原样透给设备会让它把方向标成 auto->en（2026-11-30 线上实测就是这么
+        # 回来的）。以 pair 为准，pair 解析不出来才退回 args。
+        try:
+            _a, _b = parse_pair(self.pair)
+        except ValueError:
+            _a = getattr(opts, "src_lang", "zh")
+            _b = getattr(opts, "dst_lang", "en")
+        self.src_lang, self.dst_lang = _a, _b
         self.echo_delay_s = opts.echo_delay_ms / 1000.0
         self.pace_s = opts.pace_ms / 1000.0
         # ---- 断句：相对噪声底，而不是一个写死的绝对电平 ----------------

@@ -31,6 +31,7 @@ struct app_ui {
     uint32_t shown_frames;
     uint32_t shown_rtt;
     char status[32];
+    char pair[20];                  /* 屏上的语言对标签，避免重复入队重绘 */
     char zh[APP_UI_SUB_SRC_MAX];    /* 屏上现有字幕，避免重复入队重绘 */
     char en[APP_UI_SUB_LINES][APP_UI_SUB_DST_MAX];
     esp_gsp_err_t last_error;
@@ -259,6 +260,14 @@ static void paint(struct app_ui *state, const app_ui_telemetry_t *t)
     format_peak(buf, sizeof(buf), t->peak);
     remember_error(state, gsp_interp_peak_val_set_text(state->ui, buf));
 
+    /* 语言对标签：右上角那个可以点的地方。切成下一个由 main 的触摸任务负责，
+     * UI 这里只负责把中继确认过的结果画出来。 */
+    if (strcmp(state->pair, t->pair_text) != 0) {
+        if (gsp_interp_pair_val_set_text(state->ui, t->pair_text) == ESP_GSP_OK) {
+            snprintf(state->pair, sizeof(state->pair), "%s", t->pair_text);
+        }
+    }
+
     format_status(buf, sizeof(buf), t);
     if (strcmp(state->status, buf) != 0) {
         if (gsp_interp_status_val_set_text(state->ui, buf) == ESP_GSP_OK) {
@@ -321,6 +330,7 @@ esp_gsp_err_t app_ui_create(esp_gsp_handle_t ui, app_ui_telemetry_fn src, void *
     /* 缓存里塞一个不可能出现的值：否则"要显示的也是空串"时 strcmp 相等，
      * 首帧什么都不会写，场景里烤进去的示例文本会一直留在屏上。 */
     state->zh[0] = '\x01';
+    state->pair[0] = '\x01';
     for (int i = 0; i < APP_UI_SUB_LINES; i++) {
         state->en[i][0] = '\x01';
     }

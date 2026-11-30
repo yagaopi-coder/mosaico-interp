@@ -34,6 +34,9 @@ typedef struct {
     uint8_t  link;            /**< 0=断 1=连接中 2=通 3=故障 */
     int      error_code;      /**< 初始化错误码，0 正常 */
 
+    /* 当前语言对的屏显标签（"中/英"）。空串表示中继还没下发语言对表。 */
+    char     pair_text[20];
+
     /* 字幕：原文一行 + 译文两行。字符串为空表示这一句还没有/已超时。 */
     char     sub_src[APP_UI_SUB_SRC_MAX]; /**< 原文（中文），UTF-8 */
     char     sub_dst[APP_UI_SUB_DST_MAX]; /**< 译文（英文），UTF-8 */

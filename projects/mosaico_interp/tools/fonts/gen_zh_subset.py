@@ -36,6 +36,10 @@ from pathlib import Path
 ASCII = "".join(chr(c) for c in range(0x20, 0x7F))
 PUNCT = "　，。、？！：；“”‘’（）《》〈〉【】—…·％℃×±°"
 CJK_BASE = "〇々"
+# 假名。加日语方向后字幕里会出现假名，一个字都不能少——缺字形就是空白框，
+# 18 px 下和"这一行没渲染出来"完全没法区分。Noto Sans SC 覆盖 188/190（缺 U+30FB
+# 之外的个别符号，本身也不出现在正常句子里）。
+KANA = "".join(chr(c) for c in range(0x3041, 0x3100))
 
 # 车间领域词表：通用词频里排不进前 2048，但在这里天天要说。
 # 「铣」「螺」这类字单独看频次很低（全藏在「铣床」「螺纹」里），
@@ -53,6 +57,7 @@ DOMAIN_WORDS = """
 发货 送货 提货 装箱 木箱 托盘 清单 物流 快递 到货 签收 报价 客户 供应商 采购 合同 发票
 税率 付款 项目 订单 交期 数量 质量 工艺 流程 标准 规范 安全 现场 老板 经理 主管 师傅
 同事 上午 下午 中午 晚上 明天 后天 昨天 下周 本周 周末 会议 开会 电话 微信 确认 回传
+粤语 粤 嘅 咗 唔 冇 喺 哋 乜 嘢 睇 揾 嗰 啲 佢 咁 噉 嚟 攞 瞓
 """
 
 DEFAULT_HANZI = 2048
@@ -100,11 +105,61 @@ def load_hanzi(top: int) -> list[str]:
     return [ch for ch, _ in core] + domain
 
 
-def build_corpus(hanzi: int) -> str:
-    """ASCII → 标点 → 汉字，逐段去重后拼成一份语料。"""
+def jis_kanji() -> str:
+    """JIS X 0208 里的全部汉字（约 6355 个）。
+
+    为什么要这份表：日语字幕用的字形里有一大半是**跟简体中文不同码位**的
+    （図 U+56F3 vs 图 U+56FE、対 vs 对、実 vs 实），按中文词频取字永远取不到，
+    屏上就是空框。而 JIS 的字符集在 Python 里现成——Shift-JIS 双字节能解出来的
+    汉字就是 JIS X 0208 的汉字，不用外部词表也不用联网。
+
+    全 CJK 基本区（2.1 万字）烘出来是 12.9 MiB，塞不进 16 MB flash 的机器；
+    3.5 千中文常用字 + 6.4 千日文汉字的并集约 8 千字，18 px 下 2.6 MB 左右。
+    """
+    found: dict[int, str] = {}
+    for lead in range(0x81, 0xF0):
+        for trail in range(0x40, 0xFF):
+            try:
+                ch = bytes((lead, trail)).decode("shift_jis")
+            except UnicodeDecodeError:
+                continue
+            if len(ch) == 1 and "一" <= ch <= "鿿":
+                found[ord(ch)] = ch
+    return "".join(found[cp] for cp in sorted(found))
+
+
+def full_cjk(source: Path) -> str:
+    """把字体里实际有的整个 CJK 基本区都纳入语料（约 2.1 万字）。
+
+    这条路是给"中日双语"用的：日语字幕用的字形里，有一大半是跟简体中文
+    不同码位的（図 U+56F3 / 图 U+56FE 是两个码点），靠中文词频永远取不到。
+    分区扩到 9 MiB 之后放得下，就不用再按字频摊了——摊字频的代价是随机
+    冒出一个空框，而空框在干活的人眼里就是"设备坏了"。
+    """
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(source, lazy=True)
+    covered: set[int] = set()
+    for table in font["cmap"].tables:
+        covered |= set(table.cmap.keys())
+    font.close()
+    return "".join(chr(cp) for cp in sorted(covered) if 0x4E00 <= cp <= 0x9FFF)
+
+
+def build_corpus(hanzi: int, source: Path = None, ja: bool = False) -> str:
+    """ASCII → 标点 → 假名 → 汉字，逐段去重后拼成一份语料。
+
+    source 给定时走"全 CJK 基本区"（中日双语用），否则按字频取 hanzi 个。
+    """
     out: list[str] = []
     have: set[str] = set()
-    for chunk in (ASCII, PUNCT, CJK_BASE, "".join(load_hanzi(hanzi))):
+    if source is not None:
+        hanzi_part = full_cjk(source)
+    else:
+        hanzi_part = "".join(load_hanzi(hanzi))
+    if ja:
+        hanzi_part += jis_kanji()
+    for chunk in (ASCII, PUNCT, CJK_BASE, KANA, hanzi_part):
         for ch in chunk:
             if ch in have:
                 continue
@@ -150,13 +205,21 @@ def main() -> int:
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--source", type=Path, help="完整的 Noto Sans SC TTF/OTF")
-    ap.add_argument("--hanzi", type=int, default=DEFAULT_HANZI, help="汉字个数")
+    ap.add_argument("--hanzi", type=int, default=DEFAULT_HANZI,
+                    help="汉字个数（只在没有 --full-cjk 时生效）")
+    ap.add_argument("--ja", action="store_true",
+                    help="并入 JIS X 0208 的 6355 个日文汉字（中日双语用）")
+    ap.add_argument("--full-cjk", action="store_true",
+                    help="收全部 CJK 基本区（约 2.1 万字，需 ui_apps ≥ 9 MiB）。"
+                         "中日/中粤双语必须用这个：日文汉字有一大半是独立码位")
     ap.add_argument("--weight", type=int, default=400, help="可变字体的字重")
     ap.add_argument("--charset", type=Path, default=fonts / "zh_charset.txt")
     ap.add_argument("--font-out", type=Path, default=fonts / "NotoSansSC-Regular.subset.ttf")
     args = ap.parse_args()
 
-    text = build_corpus(args.hanzi)
+    if args.full_cjk and not args.source:
+        sys.exit("--full-cjk 需要同时给 --source：字表要从字体实际的 cmap 里取")
+    text = build_corpus(args.hanzi, args.source if args.full_cjk else None, args.ja)
     args.charset.parent.mkdir(parents=True, exist_ok=True)
     args.charset.write_text(text, encoding="utf-8")
     hanzi_n = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")

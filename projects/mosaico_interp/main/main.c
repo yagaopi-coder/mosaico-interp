@@ -7,6 +7,9 @@
 #include "app_transport.h"
 #include "app_ui.h"
 #include "esp_iris.h"
+#include "esp_lcd_touch.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include "iris_ota_support.h"
 #include "iris_screen_mirror.h"
@@ -96,6 +99,11 @@ static void pull_audio_telemetry(void *ctx, app_ui_telemetry_t *out)
         out->drops = link.tx_dropped + stats.play_drops;
     }
 
+    if (application.session) {
+        app_session_pair_label(application.session, out->pair_text,
+                               sizeof(out->pair_text));
+    }
+
     app_session_subtitle_t sub;
     if (application.session &&
         app_session_read_subtitle(application.session, &sub) == ESP_OK) {
@@ -103,6 +111,59 @@ static void pull_audio_telemetry(void *ctx, app_ui_telemetry_t *out)
         memcpy(out->sub_dst, sub.dst, sizeof(out->sub_dst));
         out->sub_age_ms = sub.age_ms;
         out->sub_segments = sub.segments;
+    }
+}
+
+/* ---- 触摸切语言对 --------------------------------------------------
+ * 屏幕右上角显示当前语言对（中/英、中/日、普/粤），点一下就切下一个。
+ *
+ * 为什么不建 GSP 里的按钮：GSP 是构建期烘死场景的，加交互元素要改场景 JSON 并
+ * 重烘整包（21 k 字形已经要烘几分钟），而且触摸事件还要再走一遍它的派发。
+ * 这里直接读触摸控制器：代价是 60 ms 一次的 I2C 轮询，好处是加语言不动场景。
+ *
+ * 命中区域取右上角 150×96（含标签周围留白）：480×480 的屏上这块不与字幕
+ * 和电平条重叠，误触概率最低。 */
+#define TOUCH_POLL_MS 60
+#define TOUCH_HIT_X_MIN 300
+#define TOUCH_HIT_Y_MAX 96
+
+static void cycle_language_pair(void)
+{
+    if (!application.session || !application.link) {
+        return;
+    }
+    char next[APP_SESSION_PAIR_ID_MAX];
+    if (app_session_cycle_pair(application.session, next, sizeof(next)) != ESP_OK) {
+        return; /* 中继只下发了 0/1 个语言对：没什么可切的 */
+    }
+    char json[64];
+    snprintf(json, sizeof(json), "{\"t\":\"set_pair\",\"pair\":\"%s\"}", next);
+    if (app_transport_send_event(application.link, json) == ESP_OK) {
+        ESP_LOGI(TAG, "pair -> %s", next);
+    }
+}
+
+static void touch_task(void *arg)
+{
+    esp_lcd_touch_handle_t tp = arg;
+    bool latched = false;
+    while (true) {
+        esp_lcd_touch_read_data(tp);
+        uint16_t x[1] = {0};
+        uint16_t y[1] = {0};
+        uint8_t count = 0;
+        const bool pressed =
+            esp_lcd_touch_get_coordinates(tp, x, y, NULL, &count, 1) && count > 0;
+        if (pressed) {
+            /* 只在按下的沿触发一次：按住不放不该连续切过好几个语言对 */
+            if (!latched && x[0] >= TOUCH_HIT_X_MIN && y[0] <= TOUCH_HIT_Y_MAX) {
+                cycle_language_pair();
+            }
+            latched = true;
+        } else {
+            latched = false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
     }
 }
 
@@ -142,6 +203,14 @@ void app_main(void)
     if (display_err != ESP_OK) {
         ESP_LOGE(TAG, "Display unavailable (0x%x); Recovery RPC remains active", display_err);
         return;
+    }
+    if (display.touch) {
+        /* 栈给到 3 KB：里面只调 send_event（不分配大缓冲），留余量防溢出。 */
+        if (xTaskCreate(touch_task, "ui_touch", 3072, display.touch, 2, NULL) != pdPASS) {
+            ESP_LOGW(TAG, "touch task unavailable; language stays on the relay default");
+        }
+    } else {
+        ESP_LOGW(TAG, "no touch panel; pair switching only from the relay side");
     }
     ESP_ERROR_CHECK(iris_screen_mirror_init());
     ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));

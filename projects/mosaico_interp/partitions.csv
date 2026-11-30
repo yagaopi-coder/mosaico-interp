@@ -1,3 +1,9 @@
+# 2026-11-30 重分区：中日双语字幕要收全 CJK 基本区（约 2.1 万字 @18px ≈ 6.8 MB），
+# 原来的 ui_apps 只有 1 MiB（已用 785 KB）根本放不下。而 main_app 分了 12.9 MB、
+# 固件实际只有 1.87 MB，白放着 11 MB。腾出来给字库。
+#   旧：main_app 0xcf0000 (12.9M) @0x210000 / ui_apps 0x100000 (1M) @0xf00000
+#   新：main_app 0x3f0000 (4M)    @0x210000 / ui_apps 0x900000 (9M) @0x600000
+# 代价：刷分区表会清空 nvs/ui_apps，设备侧没有需要保留的数据。
 # Name,    Type, SubType, Offset,   Size,     Flags
 otadata,   data, ota,     0x9000,   0x2000,
 phy_init,  data, phy,     0xb000,   0x1000,
@@ -5,5 +11,5 @@ sysmeta,   data, nvs,     0xc000,   0x14000,
 vibe_mode, app,  test,    0x20000,  0x1c0000,
 coredump,  data, coredump,0x1e0000, 0x20000,
 nvs,       data, nvs,     0x200000, 0x10000,
-main_app,  app,  ota_0, 0x210000, 0xcf0000,
-ui_apps,   data, 0x40,    0xf00000, 0x100000,
+main_app,  app,  ota_0, 0x210000, 0x3f0000,
+ui_apps,   data, 0x40,    0x600000, 0x900000,
