@@ -126,6 +126,11 @@ static void pull_audio_telemetry(void *ctx, app_ui_telemetry_t *out)
 #define TOUCH_POLL_MS 60
 #define TOUCH_HIT_X_MIN 300
 #define TOUCH_HIT_Y_MAX 96
+/* 两次切换的最小间隔。2026-11-30 真机日志里出现过两秒内 `pair -> zh:ja`
+ * 紧跟 `pair -> zh:yue`：一次点击被算成两次，用户想切「中/日」却落在「普→粤」，
+ * 于是他说日语时按粤语处理，听着像"日语没译成中文"。按下沿去抖挡不住这种
+ * 抬起-再按下 的抖动，再加一道时间闸。 */
+#define TOUCH_MIN_GAP_MS 450
 
 static void cycle_language_pair(void)
 {

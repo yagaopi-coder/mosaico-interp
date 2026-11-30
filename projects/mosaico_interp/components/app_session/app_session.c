@@ -211,8 +211,14 @@ static const char *pair_display(const char *id)
     if (strcmp(id, "zh:ja") == 0) {
         return "中/日";
     }
+    /* 用「转」而不是箭头 →：箭头 U+2192 不在字库的汉字区里，gspc 烘字形时
+     * 不带它，屏上就是空框（而且 bundle 大小一个字节都不变，很难察觉）。
+     * 三个汉字都在字库里，一眼看得懂方向。 */
     if (strcmp(id, "zh:yue") == 0) {
-        return "普/粤";
+        return "普转粤";
+    }
+    if (strcmp(id, "yue:zh") == 0) {
+        return "粤转普";
     }
     return id;
 }

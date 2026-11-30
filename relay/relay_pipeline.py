@@ -44,6 +44,7 @@ from langs import (  # noqa: E402
     DEFAULT_PAIR,
     LANGS,
     LANG_NAME,
+    ONEWAY,
     PAIRS,
     VOICES,
     parse_pair,
@@ -51,15 +52,53 @@ from langs import (  # noqa: E402
 
 
 
-# 领域提示词的口径（原文见 LANGS 里 zh 的 prompt）：whisper 的 initial_prompt
-# 本质是"风格样例"，给几句同风格的话比给一串名词管用得多——实测单给名词表时
-# "件的交期"仍会听成"建的交期"，换成整句样例后连"是"被听成"试"这种毛病也住了。
+# 领域提示词的口径（内容见 LANGS 里 zh/ja 的 prompt）。
 #
-# 2026-11-28 实测（6 句车间口语、按真机电平加噪、字错率）：
-#     base  + 旧提示词(77字)  19.3%      small + 旧提示词  17.1%
-#     base  + 本提示词(144字) 19.2%      small + 本提示词   8.9%
-# 同音字错的都是**词**：铣床→洗成、进给→经济、螺纹孔→罗文宏、质检→至简、
-# 垫片→电片、生产会→身场会，所以提示词必须把这些词写进去。
+# ⚠️ 2026-11-30 改过一次方向：原来是六句连贯的车间描述（"给整句样例比给名词表
+# 管用"），但真机 25 段录音证明它在**没有语音**的段上会被原样背出来——20/25 段
+# 吐「这批件的图号件号写在工艺卡上」，而且这些段 no_speech_prob=0.00。所以现在
+# 只用术语词表，配合 asr_server 的三条回声判据。
+#
+# 提示词仍然必须要：有 ground truth 的对照（edge 合成 8 句）显示
+#     挂提示词 字错率 6.8%   /   不挂 30.3%
+# 不挂时还满屏繁体（主軸轉速、盤鬆了），提示词同时在压简体输出。
+#
+# 提示词补不掉的同音字错，下面这张表兜：铣床→洗成、螺纹孔→罗文宏/鸯文孔、
+# 进给→经济、质检→至简、垫片→电片。只收"车间语境里几乎不可能有别的含义"的，
+# 宁可漏也不要把对的改错。
+TERM_FIX = (
+    ("螺蚊孔", "螺纹孔"),
+    ("鸯文孔", "螺纹孔"),
+    ("铺纹孔", "螺纹孔"),
+    ("罗文孔", "螺纹孔"),
+    ("罗文宏", "螺纹孔"),
+    ("螺问孔", "螺纹孔"),
+    ("外鞋单", "外协单"),
+    ("外斜单", "外协单"),
+    ("外协担", "外协单"),
+    ("龙门喜", "龙门铣"),
+    ("龙门洗", "龙门铣"),
+    ("龙门先", "龙门铣"),
+    ("进几量", "进给量"),
+    ("进给亮", "进给量"),
+    ("工差", "公差"),
+    # 日语 こうさ 的同音字：whisper small 稳定选「交差」（交叉）而不是「公差」，
+    # 挂了提示词也一样。中文里"交差"几乎不出现，合并处理没有副作用。
+    ("交差", "公差"),
+    ("至简", "质检"),
+)
+
+
+def fix_terms(text):
+    """把 ASR 的高频同音字错纠回车间术语。
+
+    手写映射而不是让 MT 兜：MT 也会跟着错（实测「鸯文孔」被译成「英文孔」），
+    而且错字会进字幕。这里改的是原文，字幕和译文就都对了。
+    """
+    for bad, good in TERM_FIX:
+        if bad in text:
+            text = text.replace(bad, good)
+    return text
 
 # 同传的口径：短句、口语、宁可直译也不要加解释。
 # 最后一句是容错：ASR 必然带同音字错误（是/试、供/工），让模型按语义纠回来，
@@ -486,7 +525,14 @@ class Interpreter:
             pair = ("zh", dst_lang or "en") if (src_lang in (None, "auto")) else (src_lang, dst_lang or "en")
             fixed_src = None if src_lang in (None, "auto") else src_lang
         self.pair = parse_pair(pair) if isinstance(pair, str) else tuple(pair)
-        self.fixed_src = fixed_src or ""
+        # 单向语言对（普/粤）：说话方由 pair 的第一个位置写死，不靠文本猜。
+        # 粤语按 zh 转写后会被归一化成普通话，文本特征判不出方向（见 langs.PAIRS 注释）。
+        if fixed_src:
+            self.fixed_src = fixed_src
+        elif ONEWAY.get("%s:%s" % self.pair):
+            self.fixed_src = self.pair[0]
+        else:
+            self.fixed_src = ""
         # 上一句的语言：只在判定置信度低时做兜底，不做主判据
         self.last_lang = self.fixed_src or self.pair[0]
         self.asr = AsrClient()
@@ -501,10 +547,13 @@ class Interpreter:
     def set_pair(self, pair):
         """运行时换语言对。返回新的一对，非法输入抛 ValueError（调用方要接住）。"""
         new_pair = parse_pair(pair) if isinstance(pair, str) else tuple(pair)
+        oneway = ONEWAY.get("%s:%s" % new_pair, False)
         with self._pair_lock:
             self.pair = new_pair
-            self.fixed_src = ""
-            self.last_lang = new_pair[0]
+            # 换到单向对（普/粤）要跟着改方向，换回双向对要清掉，否则会一直
+            # 卡在上一次的单向里，用户切回来发现方向不可切。
+            self.fixed_src = new_pair[0] if oneway else ""
+            self.last_lang = self.fixed_src or new_pair[0]
         return new_pair
 
     def target_for(self, src_lang):
@@ -564,6 +613,7 @@ class Interpreter:
                              "dropped": asr.get("dropped", ""),
                              "no_speech": asr.get("no_speech", 0.0)})
             return None
+        src_text = fix_terms(src_text)
 
         if self.dual:
             src_lang = asr["lang"] or self.last_lang
