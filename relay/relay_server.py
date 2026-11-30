@@ -25,6 +25,9 @@ import threading
 import time
 import wave
 
+# 语言表是纯数据，顶层导入没问题（relay_pipeline 才带 av/piper 的重依赖）
+from langs import DEFAULT_PAIR, PAIRS, parse_pair
+
 import numpy as np
 
 MAGIC = 0x4D
@@ -104,6 +107,10 @@ class Session(threading.Thread):
         self.mode = opts.mode
         self.src_lang = getattr(opts, "src_lang", "zh")
         self.dst_lang = getattr(opts, "dst_lang", "en")
+        # 当前语言对（"zh:ja"）。设备可以发 set_pair 随时换，所以它属于会话状态，
+        # 不是进程级常量。
+        self.pair = getattr(opts, "pair", DEFAULT_PAIR)
+        self.pairs = getattr(opts, "pairs_available", []) or [self.pair]
         self.echo_delay_s = opts.echo_delay_ms / 1000.0
         self.pace_s = opts.pace_ms / 1000.0
         # ---- 断句：相对噪声底，而不是一个写死的绝对电平 ----------------
@@ -191,7 +198,7 @@ class Session(threading.Thread):
             # 延迟导入：echo 模式在没装 av/piper 的机器上也要能跑起来
             from relay_pipeline import Interpreter
 
-            self.interp = Interpreter(opts.src_lang, opts.dst_lang)
+            self.interp = Interpreter(pair=self.pair)
 
     # ---- 帧发送 -------------------------------------------------------
     def _send_now(self, ftype: int, seq: int, payload: bytes = b"", flags: int = 0) -> None:
@@ -301,7 +308,13 @@ class Session(threading.Thread):
                 #
                 # 这些帧是在播报开始**之前**录的，物理上不可能有回声，所以放心上交。
                 salvaged = 0
-                if len(self.segment) >= self.min_segment_frames and self._has_speech(self.segment):
+                # 抢回来的段要比正常段更严格：这是一句被闸门从中间切断剩的小半截，
+                # 送去识别只会得到碎片。2026-11-30 日语验收就踩到了——前 1.24 s 被
+                # 播报闸门吃掉，剩 1.44 s 残片，whisper 对着它编出
+                # 「ご視聴ありがとうございました」然后被播出来。
+                # 1.2 s 以下当没说过，宁可漏一句也不要播一句假的。
+                if (len(self.segment) >= max(self.min_segment_frames, 30)
+                        and self._has_speech(self.segment)):
                     salvaged = len(self.segment)
                     self.flush_segment()
                     self.salvaged += 1
@@ -638,10 +651,30 @@ class Session(threading.Thread):
                     "session": self.session_id,
                     "down": {"codec": "pcm", "sr": 16000},
                     "lang": {"from": self.src_lang, "to": self.dst_lang},
+                    "pair": self.pair,
+                    "pairs": self.pairs,
                 }
             )
+        elif kind == "set_pair":
+            self.set_pair(obj.get("pair") or "")
         else:
             print(f"event {kind}: {json.dumps(obj, ensure_ascii=False)[:160]}", flush=True)
+
+    def set_pair(self, pair):
+        """设备发 set_pair 换语言对。不用重启服务，下一个段就生效。"""
+        if not self.interp:
+            return
+        try:
+            new_pair = self.interp.set_pair(pair)
+        except ValueError as exc:
+            print(f"set_pair rejected: {exc}", flush=True)
+            self.send_event({"t": "error", "code": "bad_pair", "detail": str(exc)})
+            return
+        self.pair = "%s:%s" % new_pair
+        self.src_lang, self.dst_lang = new_pair
+        print(f"pair -> {self.pair}", flush=True)
+        # 回一个 ack：设备要靠它确认切换成功（菜单是乐观更新的，得能纠正）
+        self.send_event({"t": "pair_ack", "pair": self.pair})
 
     def handle_metrics(self, payload: bytes) -> None:
         try:
@@ -819,6 +852,12 @@ def main() -> None:
     ap.add_argument("--submit-mute", action="store_true",
                     help="段一提交就关麦（旧行为）。默认不关——ASR/MT/TTS 那 2.5 s 里"
                          "用户接着说的一半话会被整段丢掉，现场症状是长句只译出前半句")
+    ap.add_argument("--pair", default="",
+                    help="语言对，双向自动：「zh:en」「zh:ja」「zh:yue」。留空则按 "
+                         "--src-lang/--dst-lang 推导（老配置照样能跑）。"
+                         "设备可以发 set_pair 事件在运行时换，不用重启")
+    ap.add_argument("--pairs", default="",
+                    help="下发给设备做菜单的语言对，逗号分隔；留空=注册表里全部")
     ap.add_argument("--silence-frames", type=int, default=25,
                     help="连续多少静音帧算一句结束（25=1000 ms）。短了会把长句在停顿处切断——"
                          "中文句子中间「说一句、喘一下、接着说」很常见，必须给足。"
@@ -857,6 +896,18 @@ def main() -> None:
         help="每 5 秒给设备发一条假字幕（格式：原文|译文），用来验证屏幕渲染而不必真说话",
     )
     args = ap.parse_args()
+    if args.pair:
+        args.pair = "%s:%s" % parse_pair(args.pair)
+    elif args.src_lang in ("auto", ""):
+        args.pair = "zh:%s" % args.dst_lang
+    else:
+        args.pair = "%s:%s" % (args.src_lang, args.dst_lang)
+    known = [p["id"] for p in PAIRS]
+    if args.pair not in known:
+        known.append(args.pair)
+    args.pairs_available = (
+        [p.strip() for p in args.pairs.split(",") if p.strip()] if args.pairs else known
+    )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

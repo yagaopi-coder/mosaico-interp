@@ -36,34 +36,30 @@ MT_URL = "http://127.0.0.1:8888/v1/chat/completions"
 MT_MODEL = "Qwen3.8-Flash-Next"
 
 VOICE_DIR = "/home/bona/relay/voices"
-VOICES = {
-    "en": "en_US-lessac-medium",
-    "zh": "zh_CN-huayan-medium",
-}
-LANG_NAME = {"zh": "Simplified Chinese", "en": "English", "ja": "Japanese"}
 
-# 领域提示词：只给中文方向用。whisper 的 initial_prompt 本质是"风格样例"，
-# 给几句同风格的话比给一串名词管用得多——实测单给名词表时"件的交期"仍会听成
-# "建的交期"，换成整句样例后连"是"被听成"试"这种毛病也住了。
-# 英文方向必须留空，否则会把英文硬拽成中文（ERP 那个容器踩过的坑）。
+# 语言注册表已拆到 langs.py（顶层不引 av，echo 模式也能用）。这里 re-export
+# 是老脚本的兼容入口：评测脚本一直按 rp.ASR_PROMPT["zh"] 取提示词。
+from langs import (  # noqa: E402
+    ASR_PROMPT,
+    DEFAULT_PAIR,
+    LANGS,
+    LANG_NAME,
+    PAIRS,
+    VOICES,
+    parse_pair,
+)
+
+
+
+# 领域提示词的口径（原文见 LANGS 里 zh 的 prompt）：whisper 的 initial_prompt
+# 本质是"风格样例"，给几句同风格的话比给一串名词管用得多——实测单给名词表时
+# "件的交期"仍会听成"建的交期"，换成整句样例后连"是"被听成"试"这种毛病也住了。
 #
 # 2026-11-28 实测（6 句车间口语、按真机电平加噪、字错率）：
 #     base  + 旧提示词(77字)  19.3%      small + 旧提示词  17.1%
 #     base  + 本提示词(144字) 19.2%      small + 本提示词   8.9%
-# 结论：小模型才吃得出领域词的好处，base 基本不敏感。同音字错的都是**词**：
-# 铣床→洗成、进给→经济、螺纹孔→罗文宏、质检→至简、垫片→电片、生产会→身场会，
-# 所以提示词必须把这些词写进去。代价是长了，但纯噪声输入两种尺寸都返回空，
-# 没有出现"把提示词背出来"的幻觉。
-ASR_PROMPT = {
-    "zh": (
-        "车间里的机床有龙门铣、铣床、车床、磨床、钻床和加工中心。"
-        "主轴转速、进给量、切削参数按工艺卡设定。"
-        "刀片磨损了就换刀，夹具和卡盘要先找正。"
-        "螺纹孔、螺栓、螺母和垫片的尺寸看图纸公差，差几丝就得返工。"
-        "加工完送到质检，检验合格再入库发货。"
-        "这批件的图号件号写在工艺卡上，交期是下周五，客户下午来验货。"
-    ),
-}
+# 同音字错的都是**词**：铣床→洗成、进给→经济、螺纹孔→罗文宏、质检→至简、
+# 垫片→电片、生产会→身场会，所以提示词必须把这些词写进去。
 
 # 同传的口径：短句、口语、宁可直译也不要加解释。
 # 最后一句是容错：ASR 必然带同音字错误（是/试、供/工），让模型按语义纠回来，
@@ -181,10 +177,15 @@ class AsrClient:
                 self._t2s = False
         return self._t2s.convert(text) if self._t2s else text
 
-    def transcribe(self, pcm, lang_hint="auto", prompt="", hint="", prompt_lang="zh"):
+    def transcribe(self, pcm, lang_hint="auto", prompt="", hint="", prompt_lang="zh",
+                   prompts=None):
         """lang_hint='auto' 时由服务端先用 tiny 判语言，再用 small 显式转写。
 
         hint 只在判定置信度太低（极短句/噪声）时兜底，一般填上一句的语言。
+        prompts={语言码: 提示词} 给双向多语言用：事前不知道这句是哪种语言，所以
+        整张表一起发，服务端判完语言再挑对应那份。加日语后必须有这条路——早先
+        固定只发中文提示词，是靠"判出别的语言就丢掉"兜住的，日语永远挂不上自己
+        的提示词，实测「公差」会被听成「考察」。
         """
         t0 = time.monotonic()
         boundary = "----mosaicoasr"
@@ -193,6 +194,9 @@ class AsrClient:
             f'{lang_hint}\r\n'
             + (f'--{boundary}\r\nContent-Disposition: form-data; '
                f'name="initial_prompt"\r\n\r\n{prompt}\r\n' if prompt else "")
+            + (f'--{boundary}\r\nContent-Disposition: form-data; '
+               f'name="prompts"\r\n\r\n{json.dumps(prompts, ensure_ascii=False)}\r\n'
+               if prompts else "")
             + f'--{boundary}\r\nContent-Disposition: form-data; '
               f'name="prompt_lang"\r\n\r\n{prompt_lang}\r\n'
             + (f'--{boundary}\r\nContent-Disposition: form-data; '
@@ -305,9 +309,10 @@ class TtsEngine:
     而等全部收完再解码要 1156~1470 ms。所以增量解码能白捡 400~680 ms。
     """
 
-    # 中文用哪个后端；edge 失败会自动退回 piper（离线兜底）
-    ZH_BACKEND = "edge"
-    EDGE_VOICES = {"zh": "zh-CN-XiaoxiaoNeural", "en": "en-US-AriaNeural"}
+    # 后端与音色都在 LANGS 里（`tts` 字段）。这里保留两个只读视图给评测脚本用，
+    # 别在业务分支里再判 `lang == "zh"`——加了日语/粤语之后那种写法必漏。
+    EDGE_VOICES = {k: v["tts"][1] for k, v in LANGS.items() if v["tts"][0] == "edge"}
+    ZH_BACKEND = LANGS["zh"]["tts"][0]
 
     def __init__(self, voice_dir=VOICE_DIR):
         self.voice_dir = voice_dir
@@ -318,8 +323,10 @@ class TtsEngine:
         with self._lock:
             voice = self._voices.get(lang)
             if voice is None:
-                name = VOICES.get(lang)
-                if not name:
+                backend, name = LANGS[lang]["tts"]
+                if backend != "piper":
+                    # 粤语/日语没有 piper 音色。硬回退只会读到不存在的 onnx，
+                    # 不如让调用方看到明确错误，由 stream()/synthesize() 走 edge。
                     raise ValueError(f"no piper voice for language {lang!r}")
                 # 延迟导入：只做 ASR/MT 的脚本（评测、单测）不该被迫装 piper
                 from piper import PiperVoice
@@ -365,7 +372,7 @@ class TtsEngine:
 
         import edge_tts
 
-        voice = self.EDGE_VOICES.get(lang, self.EDGE_VOICES["en"])
+        voice = LANGS[lang]["tts"][1]
 
         async def run():
             buf = bytearray()
@@ -387,7 +394,7 @@ class TtsEngine:
 
         import edge_tts
 
-        voice = self.EDGE_VOICES.get(lang, self.EDGE_VOICES["en"])
+        voice = LANGS[lang]["tts"][1]
         q = queue.Queue()  # 不设上限：生成器被提前关掉时生产者不能卡死
         sentinel = object()
 
@@ -426,7 +433,7 @@ class TtsEngine:
 
     def stream(self, text, lang):
         """按块产出 16 kHz 单声道 s16 PCM。首块可用即出声。"""
-        if lang == "zh" and self.ZH_BACKEND == "edge":
+        if LANGS[lang]["tts"][0] == "edge":
             got = False
             try:
                 for chunk in self._edge_stream(text, lang):
@@ -444,7 +451,7 @@ class TtsEngine:
     def synthesize(self, text, lang):
         t0 = time.monotonic()
         pcm = None
-        if lang == "zh" and self.ZH_BACKEND == "edge":
+        if LANGS[lang]["tts"][0] == "edge":
             try:
                 pcm = self._edge(text, lang)
             except Exception as exc:  # 断网/微软侧抖动：退回本地 piper
@@ -469,20 +476,62 @@ class Interpreter:
     实测 10.3 s 才出来，而且是乱码。判定是硬约束，宁可慢 0.2 s。
     """
 
-    # 双向模式下的方向表；表里没有的语言落到 self.dst_lang
-    PAIR = {"zh": "en", "en": "zh", "ja": "zh"}
+    def __init__(self, pair=DEFAULT_PAIR, fixed_src=None, src_lang=None, dst_lang=None):
+        """pair="zh:ja" 双向自动；fixed_src 给定则只做单向。
 
-    def __init__(self, src_lang="zh", dst_lang="en"):
-        if src_lang != "auto" and src_lang == dst_lang:
-            raise ValueError("src_lang and dst_lang must differ")
-        self.src_lang = src_lang
-        self.dst_lang = dst_lang
-        self.dual = src_lang == "auto"
+        兼容旧的 `Interpreter("auto", "en")` / `Interpreter("zh", "en")` 写法：
+        src_lang 传 "auto" 就当双向，其余按单向处理。
+        """
+        if src_lang is not None or dst_lang is not None:
+            pair = ("zh", dst_lang or "en") if (src_lang in (None, "auto")) else (src_lang, dst_lang or "en")
+            fixed_src = None if src_lang in (None, "auto") else src_lang
+        self.pair = parse_pair(pair) if isinstance(pair, str) else tuple(pair)
+        self.fixed_src = fixed_src or ""
         # 上一句的语言：只在判定置信度低时做兜底，不做主判据
-        self.last_lang = "zh" if self.dual else src_lang
+        self.last_lang = self.fixed_src or self.pair[0]
         self.asr = AsrClient()
         self.mt = Translator()
         self.tts = TtsEngine()
+        self._pair_lock = threading.Lock()
+
+    @property
+    def dual(self):
+        return not self.fixed_src
+
+    def set_pair(self, pair):
+        """运行时换语言对。返回新的一对，非法输入抛 ValueError（调用方要接住）。"""
+        new_pair = parse_pair(pair) if isinstance(pair, str) else tuple(pair)
+        with self._pair_lock:
+            self.pair = new_pair
+            self.fixed_src = ""
+            self.last_lang = new_pair[0]
+        return new_pair
+
+    def target_for(self, src_lang):
+        """这句话该译成哪种语言：语言对里"另一种"。
+
+        src 不在语言对里（比如中日模式下有人说了英文）就译成"对方"的语言，
+        也就是 pair[1]，别把整句吞掉。
+        """
+        a, b = self.pair
+        if src_lang == a:
+            return b
+        if src_lang == b:
+            return a
+        return b
+
+    def _refine_src(self, src_lang, text):
+        """普通话/粤语这一对分不出方向：whisper 把两种话都写成 zh。
+
+        只能看文本特征——粤语口语转写出来会留下「嘅咗唔冇喺哋」这类字，普通话
+        基本不会用。命中就判成粤语，否则按普通话。语言对里没有 yue 时原样返回。
+        """
+        if "yue" not in self.pair or src_lang != "zh":
+            return src_lang
+        hint = LANGS["yue"].get("yue_hint") or ()
+        if any(ch in text for ch in hint):
+            return "yue"
+        return "zh"
 
     def run(self, pcm, emit=None, on_audio=None):
         """跑完整条链，返回统计。
@@ -492,14 +541,20 @@ class Interpreter:
         """
         t_start = time.monotonic()
         if self.dual:
-            # 双向模式一律挂中文车间提示词：实测挂上后英文音频仍判为 en、
-            # 文本一字不差，而中文句能纠回"这批件""螺纹孔""返工"。
-            # 服务端看到判定语言不是 zh 会自动丢掉提示词，双保险。
-            asr = self.asr.transcribe(pcm, "auto", ASR_PROMPT.get("zh", ""),
-                                      hint=self.last_lang, prompt_lang="zh")
+            # 双向模式下**事前不知道**这句是哪种语言，所以把语言对里每个语言的
+            # 提示词一起发过去，由服务端判定完语言再挑对应那份。早先固定只发中文
+            # 提示词是靠"判出别的语言就丢掉"兜住，加日语后那样就永远挂不上日语
+            # 提示词，实测「公差」会被听成「考察」。
+            prompts = {}
+            for code in self.pair:
+                pr = ASR_PROMPT.get(code, "")
+                if pr:
+                    prompts[LANGS[code]["asr"]] = pr
+            asr = self.asr.transcribe(pcm, "auto", prompts=prompts,
+                                      hint=self.last_lang)
         else:
-            asr = self.asr.transcribe(pcm, self.src_lang,
-                                      ASR_PROMPT.get(self.src_lang, ""))
+            asr = self.asr.transcribe(pcm, LANGS[self.fixed_src]["asr"],
+                                      ASR_PROMPT.get(self.fixed_src, ""))
         src_text = asr["text"]
         if not src_text:
             if emit:
@@ -508,9 +563,13 @@ class Interpreter:
                              "no_speech": asr.get("no_speech", 0.0)})
             return None
 
-        src_lang = self.src_lang if not self.dual else (asr["lang"] or self.last_lang)
-        if src_lang == "auto":  # 服务端没判出来（老版本/判定模型缺失）
-            src_lang = self.last_lang
+        if self.dual:
+            src_lang = asr["lang"] or self.last_lang
+            if src_lang == "auto":  # 服务端没判出来（老版本/判定模型缺失）
+                src_lang = self.last_lang
+            src_lang = self._refine_src(src_lang, src_text)
+        else:
+            src_lang = self.fixed_src
 
         switched = False
         if self.dual:
@@ -520,12 +579,7 @@ class Interpreter:
                       f"(p={asr.get('prob', 0):.2f}, detect={asr.get('detect_ms', 0):.0f} ms)",
                       flush=True)
             self.last_lang = src_lang
-            dst_lang = self.PAIR.get(src_lang, self.dst_lang)
-        elif src_lang == self.dst_lang:
-            # 单向模式下说反了方向（例如中国人说了英文）：按目标语言照样合成，只要不空转
-            dst_lang = "en" if src_lang == "zh" else "zh"
-        else:
-            dst_lang = self.dst_lang
+        dst_lang = self.target_for(src_lang)
 
         if emit:
             emit("asr", {"text": src_text[:120], "ms": round(asr["ms"]),

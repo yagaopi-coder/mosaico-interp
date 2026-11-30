@@ -27,6 +27,7 @@ language=auto 的实现（2026-11-29 定版）：
   ASR_DETECT_MIN   判定最低置信度（默认 0.5，低于此值用 hint 兜底）
 """
 
+import json
 import os
 import pathlib
 import tempfile
@@ -227,6 +228,7 @@ async def asr(
     initial_prompt: str = Form(""),
     prompt_lang: str = Form("zh"),
     hint: str = Form(""),
+    prompts: str = Form(""),
 ):
     suffix = pathlib.Path(file.filename or "a.wav").suffix or ".wav"
     data = await file.read()
@@ -255,9 +257,18 @@ async def asr(
             else:
                 audio = None  # 没有判定模型：把 auto 原样交给 whisper
 
-        # 领域提示词只对匹配的语言生效。英文方向挂中文提示词实测不会带偏，
-        # 但没必要冒险——判定出来的语言不是 zh，就把提示词丢掉。
-        prompt = initial_prompt if (initial_prompt and language == prompt_lang) else ""
+        # 领域提示词只对匹配的语言生效：挂错了会把别的语言硬拽过来。
+        # 两种给法：
+        #   initial_prompt + prompt_lang  老的单提示词（单向模式）
+        #   prompts={语言码: 提示词}       双向多语言，判定完语言再挑对应那份
+        prompt = ""
+        if prompts:
+            try:
+                prompt = (json.loads(prompts) or {}).get(language, "") or ""
+            except Exception:
+                prompt = ""
+        if not prompt and initial_prompt and language == prompt_lang:
+            prompt = initial_prompt
 
         # 段长决定要不要补跑 VAD（防跑飞，见文件头的实测数据）。auto 模式下已经
         # 有解码好的数组，直接数样本；非 auto 模式读一次 wav 头，比再解码便宜。
