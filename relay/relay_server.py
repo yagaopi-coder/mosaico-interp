@@ -28,6 +28,61 @@ import wave
 # 语言表是纯数据，顶层导入没问题（relay_pipeline 才带 av/piper 的重依赖）
 from langs import DEFAULT_PAIR, PAIRS, parse_pair
 
+# 设备找中继用的 UDP 发现端口。设备连上 Wi-Fi 后先直连编译期地址；连不上就向
+# 广播地址问一句"中继在哪"，这里单播回去自己的 IP:端口。
+DISCOVER_PORT = 8781
+DISCOVER_ASK = b"MOSAICO?DISCOVER"
+
+
+def start_discovery(listen_port, bind_port=DISCOVER_PORT):
+    """起一个 UDP 应答线程，告诉设备"我在这个 IP 的这个端口"。
+
+    为什么需要：设备的中继地址写在 relay_config.local.h 里，是**编译期常量**。
+    家里/公司能通 111.111.111.168 是因为有 SD-WAN；一旦设备改连手机热点，
+    网段变成 172.20.10.x，那个地址彻底不可达 —— 设备 Wi-Fi 连上了也找不到中继，
+    表现就是屏上一直"连接中"。有了应答，设备换任何网络都不用重刷固件。
+
+    只回给**能收到广播的同一子网**，所以不会串到别人的会话上；也不校验来源，
+    因为这条消息里没有任何秘密（只是本机地址）。
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        sock.bind(("0.0.0.0", bind_port))
+    except OSError as exc:
+        # 端口被占不该拖垮主服务：设备退回"直连编译期地址"的老路径。
+        print(f"discovery disabled: udp {bind_port} unavailable ({exc})", flush=True)
+        return None
+
+    def serve():
+        while True:
+            try:
+                data, addr = sock.recvfrom(256)
+            except OSError:
+                return
+            if not data.startswith(DISCOVER_ASK):
+                continue
+            # 用"面向这个客户端"的本机地址回：一台机器常常有多个网卡（笔记本同时
+            # 连着手机热点和 Tailscale），这样才挑得到那张能回去的网卡。
+            try:
+                import socket as _s
+                probe = _s.socket(_s.AF_INET, _s.SOCK_DGRAM)
+                try:
+                    probe.connect(addr)
+                    ip = probe.getsockname()[0]
+                finally:
+                    probe.close()
+            except OSError:
+                continue
+            sock.sendto(b"MOSAICO!%s:%d" % (ip.encode(), listen_port), addr)
+
+    th = threading.Thread(target=serve, name="discovery", daemon=True)
+    th.start()
+    print(f"discovery answering on udp/{bind_port} -> tcp/{listen_port}", flush=True)
+    return th
+
+
 import numpy as np
 
 MAGIC = 0x4D
@@ -819,6 +874,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="ESP-Mosaico relay (frame protocol v1)")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8780)
+    # 设备靠 UDP 广播找中继（见 start_discovery）。关掉它不影响已有部署：
+    # 设备仍然直连编译期写死的地址。
+    ap.add_argument("--discover-port", type=int, default=DISCOVER_PORT)
+    ap.add_argument("--no-discovery", action="store_true")
     ap.add_argument(
         "--mode",
         choices=["interpret", "echo", "echo-segment", "silent"],
@@ -921,6 +980,8 @@ def main() -> None:
     srv.bind((args.host, args.port))
     srv.listen(4)
     print(f"relay listening on {args.host}:{args.port} mode={args.mode}", flush=True)
+    if not args.no_discovery:
+        start_discovery(args.port, args.discover_port)
 
     try:
         while True:

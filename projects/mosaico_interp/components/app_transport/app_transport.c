@@ -27,6 +27,25 @@ static const char *TAG = "app_transport";
 #define TRANSPORT_TASK_STACK_BYTES 8192
 #define TRANSPORT_TASK_PRIORITY    4
 
+/* ---- 中继自动发现 ----
+ *
+ * 中继地址是**编译期常量**（relay_config.local.h），这在固定网络里没问题：
+ * 家里和公司都有 SD-WAN，111.111.111.168 一直通。但设备一旦改连手机热点，
+ * 网段变成 172.20.10.x（iPhone）或 192.168.x（安卓），那个地址彻底不可达，
+ * 于是"Wi-Fi 连上了、屏上却一直连接中"。
+ *
+ * 办法：直连连续失败几次后，向局域网广播问一句，由中继单播回答自己的地址
+ * （relay/relay_server.py 的 start_discovery 负责应答）。这样换任何网络
+ * 都不用重刷固件。
+ *
+ * 触发阈值定 2 而不是 0：家里/公司直连第一次就成，绝不能为了这个多花一次广播。
+ */
+#define TRANSPORT_DISCOVER_AFTER_FAILS 2
+#define TRANSPORT_DISCOVER_PORT        8781
+#define TRANSPORT_DISCOVER_ASK         "MOSAICO?DISCOVER"
+#define TRANSPORT_DISCOVER_TRIES       3
+#define TRANSPORT_DISCOVER_WAIT_MS     700
+
 /* 崩溃现场打点：panic 文本会被日志缓冲冲掉，改用 RTC 保留内存记阶段号，
  * 下次启动时打印出来，直接指出死在哪一步。 */
 #define TRACE_MAGIC 0x4D31A5C3u
@@ -65,6 +84,11 @@ typedef struct {
  * audio=音频任务、event=任意任务的 send_event、net=传输任务取队列、drop=队列满时接住被丢帧。 */
 struct app_transport {
     app_transport_config_t cfg;
+    /* cfg.host 指向 host_buf，而不是调用方传进来的常量：自动发现需要在运行时
+     * 改写地址。host_seed / port_seed 留着编译期那份，发现失败时回退用。 */
+    char host_buf[64];
+    char host_seed[64];
+    uint16_t port_seed;
     int sock;
     TaskHandle_t task;
     QueueHandle_t txq;
@@ -156,6 +180,11 @@ esp_err_t app_transport_create(const app_transport_config_t *cfg, app_transport_
         return ESP_ERR_NO_MEM;
     }
     h->cfg = *cfg;
+    /* 复制一份地址，后面自动发现要改写它（cfg.host 从此指向 h->host_buf）。 */
+    snprintf(h->host_seed, sizeof(h->host_seed), "%s", cfg->host);
+    snprintf(h->host_buf, sizeof(h->host_buf), "%s", cfg->host);
+    h->port_seed = cfg->port;
+    h->cfg.host = h->host_buf;
     if (h->cfg.connect_timeout_ms == 0) {
         h->cfg.connect_timeout_ms = 5000;
     }
@@ -323,6 +352,78 @@ esp_err_t app_transport_send_event(app_transport_handle_t h, const char *json)
 }
 
 /* ---- socket ---- */
+
+/* 广播问一句"中继在哪"，把应答里的地址写进 host_buf。
+ *
+ * 返回 true 表示拿到新地址；false 表示没人应答，此时**回退到编译期地址**——
+ * 老版本中继不答广播，不能让设备因此连不上。
+ *
+ * 只在直连连续失败 TRANSPORT_DISCOVER_AFTER_FAILS 次之后调用，所以正常网络下
+ * 这段代码一行都不会执行。
+ */
+static bool discover_relay(struct app_transport *h)
+{
+    const int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) {
+        return false;
+    }
+    const int on = 1;
+    (void)setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(TRANSPORT_DISCOVER_PORT);
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+    bool found = false;
+    for (int i = 0; i < TRANSPORT_DISCOVER_TRIES && !found; ++i) {
+        if (sendto(sock, TRANSPORT_DISCOVER_ASK, strlen(TRANSPORT_DISCOVER_ASK), 0,
+                   (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+            ESP_LOGW(TAG, "discover broadcast failed (errno=%d)", errno);
+            break;
+        }
+        struct pollfd pfd = {.fd = sock, .events = POLLIN, .revents = 0};
+        if (poll(&pfd, 1, TRANSPORT_DISCOVER_WAIT_MS) <= 0) {
+            continue;
+        }
+        char buf[64];
+        const int n = recv(sock, buf, sizeof(buf) - 1, 0);
+        if (n <= 0) {
+            continue;
+        }
+        buf[n] = '\0';
+        /* 应答格式 MOSAICO!<ip>:<port>，见 relay/relay_server.py start_discovery。 */
+        if (strncmp(buf, "MOSAICO!", 8) != 0) {
+            continue;
+        }
+        char *ip = buf + 8;
+        char *colon = strrchr(ip, ':');
+        if (!colon) {
+            continue;
+        }
+        *colon = '\0';
+        const long port = strtol(colon + 1, NULL, 10);
+        const size_t len = strlen(ip);
+        if (len == 0 || len >= sizeof(h->host_buf) || port <= 0 || port > 65535) {
+            continue;
+        }
+        memcpy(h->host_buf, ip, len + 1);
+        h->cfg.port = (uint16_t)port;
+        found = true;
+        ESP_LOGW(TAG, "relay discovered at %s:%ld (was %s:%u)", ip, port,
+                 h->host_seed, (unsigned)h->port_seed);
+    }
+    close(sock);
+
+    if (!found && (strcmp(h->host_buf, h->host_seed) != 0 || h->cfg.port != h->port_seed)) {
+        snprintf(h->host_buf, sizeof(h->host_buf), "%s", h->host_seed);
+        h->cfg.port = h->port_seed;
+        ESP_LOGW(TAG, "no relay answered discovery, back to %s:%u", h->host_buf,
+                 (unsigned)h->port_seed);
+    }
+    return found;
+}
 
 static void close_socket(struct app_transport *h)
 {
@@ -582,6 +683,11 @@ static void net_task(void *arg)
                 continue;
             }
             gate_waits = 0;
+            /* 连不上编译期地址，就先问问局域网里谁在当中继（手机热点这种换网段
+             * 的场合，编译期地址一定不通）。正常网络下 fails 到不了这里。 */
+            if (h->consecutive_fails >= TRANSPORT_DISCOVER_AFTER_FAILS) {
+                (void)discover_relay(h);
+            }
             set_link(h, APP_TRANSPORT_LINK_CONNECTING);
             if (connect_socket(h) != ESP_OK) {
                 h->consecutive_fails += 1;
