@@ -44,9 +44,14 @@
 # ---- 密钥（绝不入库、绝不进发布包）----
 # 翻译后端的 API key 只放这三个位置之一：环境变量 MOSAICO_MT_KEY、
 # relay/mt_secret.local、~/.mosaico/mt_key。后两个在下面排除。
-# 发布/备份前跑 python relay/check_no_secret.py 自查。
+# 发布/备份前跑 python projects/mosaico_interp/tools/security/scan_secrets.py .
 **/mt_secret.local
 **/mt_key
 **/.env
 **/.env.*
 !**/.env.example
+
+# ---- 发布产物 ----
+# Ideas 发布 ZIP 由 project package 现场生成，不入库；
+# 每次上传的 sha256 记录在草稿回执里。
+dist/

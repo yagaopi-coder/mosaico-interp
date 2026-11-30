@@ -1,0 +1,39 @@
+{
+  "schema": "mosaico-ideas/project-release/1",
+  "project": {
+    "title": "随声译 · 中日粤英同传",
+    "content_type": "software",
+    "category_id": 30,
+    "tags": [
+      "语音翻译",
+      "同声传译",
+      "日语",
+      "粤语",
+      "ESP32-S31",
+      "车间现场"
+    ]
+  },
+  "firmware": "build/mosaico_interp-system-update.irisfw",
+  "website": {
+    "readme": "docs/release/README.md"
+  },
+  "device": {
+    "default_locale": "zh-CN",
+    "presentations": {
+      "zh-CN": {
+        "mode": "generate",
+        "name": "随声译",
+        "description": "中日粤英实时互译，设备端双语字幕加语音播报。需配合局域网内的中继 PC。",
+        "font": "components/app_ui/ui/fonts/NotoSansSC-Regular.subset.ttf",
+        "icon": "assets/release/icon.png"
+      },
+      "en": {
+        "mode": "generate",
+        "name": "Pocket Interpreter",
+        "description": "Real-time ZH/JA/YUE/EN interpretation with bilingual subtitles and speech on the device. Needs a relay PC on the same LAN.",
+        "font": "components/app_ui/ui/fonts/NotoSansSC-Regular.subset.ttf",
+        "icon": "assets/release/icon.png"
+      }
+    }
+  }
+}
