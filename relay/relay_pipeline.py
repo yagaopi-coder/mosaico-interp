@@ -32,18 +32,22 @@ FRAME_BYTES = SR * 2 * FRAME_MS // 1000  # 1280 B = 40 ms 单声道 s16le
 # 字错率 8.9%，base 19% 左右，代价是 6 s 音频多花约 0.8 s，值得。
 # 8901 仍留着 base，做速度和退化对照。
 ASR_URL = os.environ.get("MOSAICO_ASR_URL", "http://127.0.0.1:8902/asr")
-# 高精度 ASR 端点（medium）。只为粤语准备。
+# 高精度 ASR 端点（medium）。**默认不启用**，机制留着。
 #
-# 2026-12-01 用 edge 合成带标准答案的长句实测（3 条日语 + 3 条粤语，各跑两轮，
+# 2026-11-30 用 edge 合成带标准答案的长句实测（3 条日语 + 3 条粤语，各跑两轮，
 # 第二轮取值）：
 #      日语  small  字错率  9.0%  1.5 s   medium 7.3%  3.5 s   ← 换模型不划算
-#      粤语  small  字错率 60~63% 2.0 s   medium 31.4% 3.7 s   ← 错字直接减半
-# 日语 small 已经够（而且 medium 反而稳定把「公差」听成「交差」，靠 TERM_FIX 兜）；
-# 粤语是新模型唯一真正的收益点，所以只给 yue 这个源语言用 8901。
+#      粤语  small  字错率 60~63% 2.0 s   medium 31.4% 3.7 s   ← 错字减半，但慢一倍
+#
+# 粤语这条虽然有收益，**没有上线**：medium 常驻吃 900 MB~1.5 GB，而 DGX Spark 是
+# 统一内存，CPU 侧容器占的和 Qwen3.8-Flash-Next 推理用的是同一池 128 GB（可用只剩
+# 30 GB），为用户明确要求的"不能影响 QW 3.8 Flash Next"，宁可让粤语继续用 small。
+# 用的时候再起容器并设 MOSAICO_ASR_HI_SRC=yue，代码不用改。
 ASR_URL_HI = os.environ.get("MOSAICO_ASR_URL_HI", "http://127.0.0.1:8901/asr")
-# 哪些**源语言**走高精度端点。别拿语言对来判：`zh:yue`（普→粤）的 ASR 侧说的是
-# 普通话，small 就够；只有 `yue:zh`（粤→普）的 ASR 侧是粤语，才需要 medium。
-ASR_HI_SRC = {"yue"}
+# 哪些**源语言**走高精度端点，逗号分隔，默认空=全部走 small。
+# 别拿语言对来判：`zh:yue`（普→粤）的 ASR 侧说的是普通话，small 就够；
+# 只有 `yue:zh`（粤→普）的 ASR 侧是粤语。
+ASR_HI_SRC = {x for x in os.environ.get("MOSAICO_ASR_HI_SRC", "").split(",") if x.strip()}
 MT_URL = "http://127.0.0.1:8888/v1/chat/completions"
 MT_MODEL = "Qwen3.8-Flash-Next"
 
@@ -634,8 +638,15 @@ class Interpreter:
             asr = self.asr.transcribe(pcm, "auto", prompts=prompts,
                                       hint=self.last_lang)
         else:
+            # prompt_lang 必须跟着 fixed_src 走：服务端只有 `language == prompt_lang`
+            # 才会采用 initial_prompt，而它默认是 "zh"。不传的话，"固定语言但不是
+            # 中文"的单向会话等于从来没挂过提示词。2026-11-30 端到端实测踩到：
+            # 日语长句走这条路时提示词没生效，「納期」听成「濃厚」。
+            # 目前单向只有 zh:yue / yue:zh 两档（ASR 侧分别是 zh / yue→zh），
+            # 恰好都落在默认值上，所以这个坑一直没露头。
             asr = self.asr.transcribe(pcm, LANGS[self.fixed_src]["asr"],
                                       ASR_PROMPT.get(self.fixed_src, ""),
+                                      prompt_lang=LANGS[self.fixed_src]["asr"],
                                       hi=self.fixed_src in ASR_HI_SRC)
         src_text = asr["text"]
         if not src_text:
