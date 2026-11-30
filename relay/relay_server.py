@@ -1011,15 +1011,23 @@ def main() -> None:
         os.environ["MOSAICO_MT_MODE"] = args.mt
     # 启动时把当前后端打出来，但**绝不打印密钥**——这条日志会被 journald 收走。
     try:
-        from relay_pipeline import MT_MODE as _mt_mode, ASR_URL as _asr_url, mt_endpoint as _mt_ep
+        from relay_pipeline import (MT_MODE as _mt_mode, ASR_PROVIDER as _asr_prov,
+                                    ASR_URL as _asr_url, ASR_MODEL as _asr_model,
+                                    ASR_KEY as _asr_key, mt_endpoint as _mt_ep)
         _url, _model, _key = _mt_ep()
         print(f"mt backend: {_mt_mode} model={_model} url={_url} "
               f"key={'yes' if _key else 'no'}", flush=True)
-        print(f"asr: {_asr_url}", flush=True)
+        print(f"asr: {_asr_prov} url={_asr_url}"
+              + (f" model={_asr_model}" if _asr_model else "")
+              + (f" key={'yes' if _asr_key else 'no'}" if _asr_prov != "local" else ""),
+              flush=True)
         if _mt_mode == "official" and not _key:
             print("mt: official 模式但没找到 API key，翻译会全部失败。"
                   "跑 `python relay/relay_server.py --setup` 填一下，"
                   "或设 MOSAICO_MT_KEY", flush=True)
+        if _asr_prov != "local" and not _asr_key:
+            print(f"asr: {_asr_prov} 是云端服务但没有 key，识别会全部失败。"
+                  "跑 `--setup` 补一下，或设 MOSAICO_ASR_KEY", flush=True)
     except Exception as exc:  # 打印失败不该挡住服务
         print(f"mt backend: unknown ({exc!r})", flush=True)
     if args.pair:

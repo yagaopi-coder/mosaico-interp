@@ -22,7 +22,7 @@
    travel:
      mt:
        base: "https://api.deepseek.com/v1"
-       model: "deepseek-chat"
+       model: "deepseek-flash"
        api_key_env: "DEEPSEEK_API_KEY"   # 值放环境变量，不进文件
    ```
 

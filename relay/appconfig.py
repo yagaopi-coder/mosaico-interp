@@ -39,7 +39,13 @@ DEFAULTS = {
         "key": "",
     },
     "asr": {
-        "url": "http://127.0.0.1:8902/asr",
+        # deepseek = 用同一个 DeepSeek key 调官方 ASR（默认，¥0.39/小时，不用装模型）
+        # local    = 自己跑 relay/asr_server.py（离线，得装 faster-whisper，能吃术语表）
+        # openai   = 任何 OpenAI 兼容的 /audio/transcriptions（Groq、硅基流动、OpenAI）
+        "provider": "deepseek",
+        "url": "https://api.deepseek.com/v1/tools/asr",
+        "model": "",
+        "key": "",
     },
 }
 
@@ -47,9 +53,44 @@ DEFAULTS = {
 OFFICIAL_PRESET = {
     "mode": MODE_OFFICIAL,
     "url": "https://api.deepseek.com/v1/chat/completions",
-    "model": "deepseek-chat",
+    # ⚠️ deepseek-chat / deepseek-reasoner 已经在 2026-07-24 下线并从模型列表移除，
+    # 现在只有 deepseek-flash 和 deepseek-v4-pro。写旧名字会 400。
+    "model": "deepseek-flash",
     "key": "",
 }
+
+# 语音识别的预设。key 留空表示"沿用翻译那把"（DeepSeek 是同账号同一个 key）。
+# 顺序就是向导里的显示顺序：DeepSeek 排第一，因为它不用装任何东西，
+# 折后 ¥0.39/小时（1 小时音频 ≈ 3 毛 9），比自己养一个 whisper 容器省事。
+ASR_PRESETS = {
+    "deepseek": {
+        "label": "DeepSeek 官方（用上面那把 key，¥0.39/小时，推荐）",
+        "provider": "deepseek",
+        "url": "https://api.deepseek.com/v1/tools/asr",
+        "model": "",
+    },
+    "local": {
+        "label": "本地模型（离线，不花钱，但得自己跑 asr_server）",
+        "provider": "local",
+        "url": "http://127.0.0.1:8902/asr",
+        "model": "",
+    },
+    "groq": {
+        "label": "Groq（whisper-large-v3-turbo，有免费额度）",
+        "provider": "openai",
+        "url": "https://api.groq.com/openai/v1/audio/transcriptions",
+        "model": "whisper-large-v3-turbo",
+    },
+    "openai": {
+        "label": "其他 OpenAI 兼容端点（硅基流动 / OpenAI / 自建）",
+        "provider": "openai",
+        "url": "",
+        "model": "",
+    },
+}
+
+# 向导按这个顺序排（dict 顺序在 3.7+ 是有序的，但显式写一份更耐改）
+ASR_ORDER = tuple(ASR_PRESETS)
 
 
 def config_path() -> pathlib.Path:
@@ -87,8 +128,18 @@ def merged(cfg: dict | None = None) -> dict:
         if isinstance(value, str) and (value.strip() or field == "key"):
             base["mt"][field] = value.strip() if field != "key" else value
     asr = cfg.get("asr") if isinstance(cfg.get("asr"), dict) else {}
-    if isinstance(asr.get("url"), str) and asr["url"].strip():
-        base["asr"]["url"] = asr["url"].strip()
+    for field in ("provider", "url", "model", "key"):
+        value = asr.get(field)
+        if isinstance(value, str) and (value.strip() or field == "key"):
+            base["asr"][field] = value.strip() if field != "key" else value
+    if base["asr"]["provider"] not in ("local", "deepseek", "openai"):
+        # 认不出的值退回默认（DeepSeek），别退成 local —— 那台机器上
+        # 大概率根本没跑 asr_server，退过去等于每句话都识别失败。
+        base["asr"]["provider"] = DEFAULTS["asr"]["provider"]
+    # DeepSeek 的 ASR 和翻译是同一个账号、同一把 key。用户只填一次就够了，
+    # 这里把翻译那把接过去，省得同一个人填两遍还填漏。
+    if base["asr"]["provider"] == "deepseek" and not base["asr"]["key"]:
+        base["asr"]["key"] = base["mt"]["key"]
     if base["mt"]["mode"] not in (MODE_LOCAL, MODE_OFFICIAL):
         base["mt"]["mode"] = MODE_LOCAL
     return base
@@ -152,8 +203,16 @@ def bootstrap(cfg: dict | None = None) -> dict:
             continue
         if value or name == "MOSAICO_MT_KEY":
             os.environ[name] = value
-    if "MOSAICO_ASR_URL" not in os.environ:
-        os.environ["MOSAICO_ASR_URL"] = cfg["asr"]["url"]
+    asr_env = (
+        ("MOSAICO_ASR_PROVIDER", cfg["asr"]["provider"]),
+        ("MOSAICO_ASR_URL", cfg["asr"]["url"]),
+        ("MOSAICO_ASR_MODEL", cfg["asr"]["model"]),
+        ("MOSAICO_ASR_KEY", cfg["asr"]["key"]),
+    )
+    for name, value in asr_env:
+        if name in os.environ:
+            continue
+        os.environ[name] = value
     return cfg
 
 
@@ -161,5 +220,7 @@ def describe(cfg: dict | None = None) -> str:
     """给启动日志用的一行摘要。**不含密钥内容**，只说有没有。"""
     cfg = merged(cfg)
     mt = cfg["mt"]
+    asr = cfg["asr"]
     return (f"mode={mt['mode']} model={mt['model']} url={mt['url']} "
-            f"key={'yes' if mt['key'] else 'no'} asr={cfg['asr']['url']}")
+            f"key={'yes' if mt['key'] else 'no'} "
+            f"asr={asr['provider']} {asr['url']} key={'yes' if asr['key'] else 'no'}")

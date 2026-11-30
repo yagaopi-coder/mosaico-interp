@@ -17,22 +17,24 @@
 设备本身**不做识别也不做翻译**——ESP32-S31 跑不动这些模型。设备只负责三件事：采音、显示、播放。真正的计算在同一个局域网的一台 PC 上：
 
 ```
-  设备                          中继 PC                        模型
+  设备                          中继 PC                        模型 / 云端
 ┌────────┐   16 kHz PCM    ┌──────────────┐   ┌─────────────────────────┐
-│ 麦克风 │ ──────────────► │ VAD 断句      │──►│ faster-whisper 语音识别  │
-│        │                 │ 自动增益      │   │ Qwen 翻译               │
-│ 屏幕   │ ◄────────────── │ 字幕/音频下发 │◄──│ edge-tts / piper 朗读    │
-│ 扬声器 │   MP3 + 字幕    └──────────────┘   └─────────────────────────┘
-└────────┘
+│ 麦克风 │ ──────────────► │ VAD 断句      │──►│ 语音识别：DeepSeek / Groq│
+│        │                 │ 自动增益      │   │   或本地 whisper        │
+│ 屏幕   │ ◄────────────── │ 字幕/音频下发 │◄──│ 翻译：任意 OpenAI 兼容   │
+│ 扬声器 │   MP3 + 字幕    └──────────────┘   │ 朗读：edge-tts / piper  │
+└────────┘                                    └─────────────────────────┘
 ```
 
 所以**必须有一台中继 PC**，设备单独是跑不起来的。这台 PC 可以是笔记本，也可以是一台带显卡或统一内存的机器。
+
+但**识别和翻译都不必在本机跑**——两样都能填个 key 走云端，中继只做断句、排队和转发。这一点决定了最低门槛：一台什么模型都没装的笔记本，填两个 key 就能用。
 
 ## 跑起来
 
 ### 1. 中继端
 
-中继是一个 Python 程序，位于本仓库 `relay/` 目录。先确认依赖装好（`faster-whisper`、`fastapi`/`uvicorn`、`httpx`、`edge-tts`，以及 `ffmpeg` 在 PATH 里）。
+中继是一个 Python 程序，位于本仓库 `relay/` 目录。先确认依赖装好（`fastapi`/`uvicorn`、`httpx`、`edge-tts`，以及 `ffmpeg` 在 PATH 里）。识别和翻译都走云端时**不需要装任何模型**；只有要用本地识别才额外装 `faster-whisper`。
 
 **第一次启动会弹一个设置窗口**，让你填翻译用哪个模型：
 
@@ -44,7 +46,12 @@
 端点地址  http://127.0.0.1:8888/v1/chat/completions
 模型名    Qwen3.8-Flash-Next
 API Key   ••••••••
-ASR 地址  http://127.0.0.1:8902/asr
+
+语音识别用哪个？
+  ◉ DeepSeek 官方（用上面那把 key，¥0.39/小时，推荐）
+  ○ 本地模型（离线，不花钱，但得自己跑 asr_server）
+  ○ Groq（whisper-large-v3-turbo，有免费额度）
+  ○ 其他 OpenAI 兼容端点（硅基流动 / OpenAI / 自建）
 ```
 
 两个选项的区别只有一处：**地址和模型名填什么**。
@@ -52,7 +59,24 @@ ASR 地址  http://127.0.0.1:8902/asr
 - 自己搭了 vLLM / SGLang / Ollama / 公司网关：选第一个，把地址换成你的 `/v1/chat/completions`，模型名照抄服务端返回的那个。端点要鉴权就填 key，不用鉴权留空。
 - 直接用 DeepSeek 云端：选第二个，地址和模型名会自动换成官方的，你只需要粘 API key（在 platform.deepseek.com 申请）。
 
-窗口里有个「测试连接」，会真的发一次 1 token 的请求，**端点 / 模型名 / 密钥三项有一个不对都会当场报出来**，省得启动完才发现每句话都翻不出来。
+窗口里有个「测试连接」，会真的发一次请求，**端点 / 模型名 / 密钥三项有一个不对都会当场报出来**，省得启动完才发现每句话都翻不出来。
+
+窗口底下还有一节「语音识别用哪个」，四选一（默认第一项）：
+
+| 选择 | 要不要自己装东西 | 花费 |
+| --- | --- | --- |
+| **DeepSeek（默认）** | 不用，沿用上面翻译那把 key | ¥0.39/小时音频（五折价，原价 ¥0.78） |
+| 本地模型 | 要，自己跑 `relay/asr_server.py`（装 faster-whisper，首次启动下模型） | 免费，吃本机 CPU/GPU |
+| Groq | 不用，去 console.groq.com 免费申请 key | 有免费额度，够个人用 |
+| 其他 OpenAI 兼容 | 不用 | 看你选的服务商 |
+
+说多少秒就按多少秒计费，一小时对话大约四毛钱；一天聊满一小时，一个月十来块。默认走 DeepSeek 是因为它**不用在中继这台机器上装任何模型**，装完 Python 依赖填个 key 就能用。
+
+中/粤/英/日四种话云端都支持。DeepSeek 那条不给语言参数、靠它自己判，也**不接受术语表**，所以车间专有词的字错率会比本地那条高一点；Groq 和 OpenAI 兼容那条能吃术语表和语言参数，效果更接近本地。实测一段 5～7 秒的话，DeepSeek 转写耗时 0.8～1.1 秒，比本机 whisper-small 快三成左右。
+
+云端自动判语种偶尔会跑偏（噪声里冒出日文），中继这边有一道护栏按「你选的语言 vs 回来的文字」比对，对不上就丢掉这一句，不往屏幕上送假字幕。
+
+识别挂了只丢这一句（原因写进段日志），不会把会话打断。
 
 设置存在 `~/.mosaico/config.json`，只在这台机器上，不上传、不进仓库。要改就重跑一次：
 
@@ -108,6 +132,7 @@ python relay/relay_server.py --port 8780 --pairs "zh:en,zh:ja,zh:yue,yue:zh"
 **Pocket Interpreter** is a two-way speech interpretation terminal for factory floors and inspection sites. The handheld device captures audio, shows bilingual subtitles and plays back the translation; all recognition and translation run on a PC relay in the same LAN.
 
 - Pairs: ZH ⇄ EN, ZH ⇄ JA, ZH → YUE, YUE → ZH.
-- The device runs no models. A relay PC (Python, `relay/relay_server.py`) does VAD, speech recognition (faster-whisper), translation (any OpenAI-compatible endpoint) and text-to-speech.
+- The device runs no models. A relay PC (Python, `relay/relay_server.py`) does VAD, speech recognition (DeepSeek / Groq / any OpenAI-compatible endpoint, or a local faster-whisper server), translation (any OpenAI-compatible endpoint) and text-to-speech.
+- Speech recognition defaults to DeepSeek's hosted ASR (about ¥0.39 per hour of audio), so a fresh relay needs no local model at all. A local whisper backend is still selectable and costs nothing but CPU.
 - The relay is discovered automatically over UDP broadcast when the compiled-in address is unreachable.
 - Fully offline operation requires replacing the default `edge-tts` backend with a local one such as piper.

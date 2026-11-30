@@ -48,6 +48,81 @@ ASR_URL_HI = os.environ.get("MOSAICO_ASR_URL_HI", "http://127.0.0.1:8901/asr")
 # 别拿语言对来判：`zh:yue`（普→粤）的 ASR 侧说的是普通话，small 就够；
 # 只有 `yue:zh`（粤→普）的 ASR 侧是粤语。
 ASR_HI_SRC = {x for x in os.environ.get("MOSAICO_ASR_HI_SRC", "").split(",") if x.strip()}
+
+# ---------------------------------------------------------------- 云端识别
+#
+# 让"必须自己跑 whisper"不再是前提。三种来源：
+#   local     自己跑 relay/asr_server.py（默认，行为与从前完全一致）
+#   deepseek  DeepSeek 官方 /v1/tools/asr，和翻译同一个 key，¥0.39/小时（五折价）
+#   openai    任何 OpenAI 兼容的 /audio/transcriptions：Groq（免费额度）、
+#             硅基流动、OpenAI 官方……
+#
+# 代价要说清楚：DeepSeek 这条**不收提示词、不收语言参数**，靠它自己判语种。
+# 也就是说本地那套"车间术语表压字错率"的招在它上面用不了。OpenAI 兼容那条
+# 能吃 prompt 和 language，保留得更完整。
+ASR_PROVIDER = os.environ.get("MOSAICO_ASR_PROVIDER", "local").strip().lower()
+ASR_KEY = os.environ.get("MOSAICO_ASR_KEY", "").strip()
+ASR_MODEL = os.environ.get("MOSAICO_ASR_MODEL", "").strip()
+
+
+def _detect_script(text):
+    """按字形猜语种，给云端 ASR 用——它不返回判定结果。
+
+    中/日/英这三档靠字形就能分开：有假名是日语，只有汉字是中文，全拉丁是英语。
+    纯数字或空串返回空，让调用方退化到上一句的语言。
+    """
+    kana = cjk = latin = 0
+    for ch in text:
+        code = ord(ch)
+        if 0x3040 <= code <= 0x30FF:
+            kana += 1
+        elif 0x4E00 <= code <= 0x9FFF:
+            cjk += 1
+        elif ch.isascii() and ch.isalpha():
+            latin += 1
+    if kana:
+        return "ja"
+    if cjk:
+        return "zh"
+    if latin >= 3:
+        return "en"
+    return ""
+
+
+def _cloud_guard(text, language, duration):
+    """云端没有 asr_server 那套护栏，这里补三道最基本的。
+
+    本地那套依赖提示词和 whisper 的 no_speech 概率，云端接口不返回这些，
+    只能靠"说了多久"和"出现了哪种文字"判。宁可靠边放行，也不要把真话丢掉。
+
+    2026-11-30 用 1297 段真机录音实测，DeepSeek 在噪声段会整段编：一段中文
+    会话里冒出「めっちゃいいじゃんミステリだ」，还有一段把远处别人的聊天
+    转成「光电化学体系…EMS相关的一些工作」。它是**自动判语种且不接受 language
+    参数**的，所以这种跑偏只能在这里拦。
+    """
+    if not text:
+        return text, ""
+    if duration >= 0.5:
+        # 正常语速中文 4~6 字/秒、日语相近；超过 14 字/秒基本只能是幻觉
+        if len(text) / duration > 14:
+            return text, "too_fast"
+    script = _detect_script(text)
+    if language in ("zh", "yue"):
+        # 选的是中文，回来假名 = 被当成日语整段编了。这条实测必然要拦：
+        # 日文假名不会在中文口语里自然出现，宁可丢一句。
+        if script == "ja":
+            return text, "lang_mismatch"
+        # 纯拉丁要够长才拦：「OK」「SMC」这类夹在中文里的英文词是正常的
+        if script == "en" and len(text) >= 6:
+            return text, "lang_mismatch"
+    elif language == "ja":
+        # 日语可以写成纯汉字（「公差確認」），所以只拦纯英文
+        if script == "en" and len(text) >= 6:
+            return text, "lang_mismatch"
+    elif language == "en":
+        if script in ("zh", "ja"):
+            return text, "lang_mismatch"
+    return text, ""
 # ---------------------------------------------------------------- 翻译后端
 #
 # 两种形态，靠环境变量 MOSAICO_MT_MODE 选：
@@ -71,7 +146,7 @@ MT_LOCAL_URL = os.environ.get("MOSAICO_MT_URL", "http://127.0.0.1:8888/v1/chat/c
 MT_LOCAL_MODEL = os.environ.get("MOSAICO_MT_LOCAL_MODEL", "Qwen3.8-Flash-Next")
 MT_OFFICIAL_URL = os.environ.get(
     "MOSAICO_MT_OFFICIAL_URL", "https://api.deepseek.com/v1/chat/completions")
-MT_OFFICIAL_MODEL = os.environ.get("MOSAICO_MT_OFFICIAL_MODEL", "deepseek-chat")
+MT_OFFICIAL_MODEL = os.environ.get("MOSAICO_MT_OFFICIAL_MODEL", "deepseek-flash")
 
 _SECRET_FILES = (
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "mt_secret.local"),
@@ -313,6 +388,67 @@ class AsrClient:
                 self._t2s = False
         return self._t2s.convert(text) if self._t2s else text
 
+    def _cloud(self, pcm, lang_hint, prompt):
+        """云端转写。DeepSeek 和 OpenAI 兼容两种，请求体差别只在多几个字段。
+
+        一段最长 7 s（max-segment-frames 兜底），离云端 120 s / 8 MiB 的上限
+        还差一个量级，所以不需要分段重传。
+        """
+        t0 = time.monotonic()
+        fields = []
+        if ASR_PROVIDER == "openai":
+            if ASR_MODEL:
+                fields.append(("model", ASR_MODEL))
+            # whisper 系只认这几种语言码；yue 不在其中，交给它自己判
+            if lang_hint in ("zh", "ja", "en"):
+                fields.append(("language", lang_hint))
+            # 术语表在云端同样能压字错率，别因为换后端就丢掉
+            if prompt:
+                fields.append(("prompt", prompt))
+            fields.append(("response_format", "json"))
+
+        boundary = "----mosaicoasr"
+        body = b""
+        for name, value in fields:
+            body += (f'--{boundary}\r\nContent-Disposition: form-data; '
+                     f'name="{name}"\r\n\r\n{value}\r\n').encode()
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                 f'filename="a.wav"\r\nContent-Type: audio/wav\r\n\r\n').encode()
+        body += wrap_wav(pcm) + f"\r\n--{boundary}--\r\n".encode()
+
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        if ASR_KEY:
+            headers["Authorization"] = "Bearer " + ASR_KEY
+        req = urllib.request.Request(self.url, data=body, headers=headers)
+        duration = len(pcm) / (SR * 2)
+
+        # 云端是网络依赖，超时/抖动比本地常见得多。**不能让它把会话带走**：
+        # 丢一句的时间远小于断一次连接重连的代价，所以这里吞掉异常，
+        # 用 dropped= 把原因带回段日志。
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+        except Exception as exc:
+            print(f"cloud asr failed: {type(exc).__name__}: {exc}", flush=True)
+            return {"text": "", "lang": lang_hint, "detected": "", "prob": 1.0,
+                    "detect_ms": 0.0, "duration": duration,
+                    "dropped": f"asr_error:{type(exc).__name__}", "no_speech": 0.0,
+                    "ms": (time.monotonic() - t0) * 1000}
+
+        ms = (time.monotonic() - t0) * 1000
+        text = (data.get("text") or "").strip()
+        # DeepSeek 不返回判定语种；双向模式靠字形猜，单向模式直接用固定值
+        detected = _detect_script(text)
+        lang = lang_hint if lang_hint != "auto" else (detected or "auto")
+        text, dropped = _cloud_guard(text, lang, duration)
+        if dropped:
+            text = ""
+        elif lang == "zh" and text:
+            text = self._simplify(text)
+        return {"text": text, "lang": lang, "detected": detected,
+                "prob": 0.9 if detected else 0.0, "detect_ms": 0.0,
+                "duration": duration, "dropped": dropped, "no_speech": 0.0, "ms": ms}
+
     def transcribe(self, pcm, lang_hint="auto", prompt="", hint="", prompt_lang="zh",
                    prompts=None, hi=False):
         """lang_hint='auto' 时由服务端先用 tiny 判语言，再用 small 显式转写。
@@ -327,6 +463,9 @@ class AsrClient:
         中/日/英一律走 small：那边 medium 换来的 1.7 个百分点不值 2 s 延迟。
         """
         url = self.url_hi if hi else self.url
+        if ASR_PROVIDER != "local":
+            # 云端不分 small/medium，hi 参数对它没有意义
+            return self._cloud(pcm, lang_hint, prompt)
         t0 = time.monotonic()
         boundary = "----mosaicoasr"
         head = (
