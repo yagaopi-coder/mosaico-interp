@@ -38,7 +38,7 @@ def start_discovery(listen_port, bind_port=DISCOVER_PORT):
     """起一个 UDP 应答线程，告诉设备"我在这个 IP 的这个端口"。
 
     为什么需要：设备的中继地址写在 relay_config.local.h 里，是**编译期常量**。
-    家里/公司能通 111.111.111.168 是因为有 SD-WAN；一旦设备改连手机热点，
+    家里/公司能通那个地址是因为有 SD-WAN；一旦设备改连手机热点，
     网段变成 172.20.10.x，那个地址彻底不可达 —— 设备 Wi-Fi 连上了也找不到中继，
     表现就是屏上一直"连接中"。有了应答，设备换任何网络都不用重刷固件。
 
@@ -880,7 +880,8 @@ def main() -> None:
     ap.add_argument("--no-discovery", action="store_true")
     # 翻译后端：local=本机 TensorFold（不需要密钥），official=DeepSeek 官方 API。
     # 在外连不回 168 时切 official；密钥走环境变量 MOSAICO_MT_KEY 或
-    # relay/mt_secret.local，**绝不进仓库**（见 relay/check_no_secret.py）。
+    # relay/mt_secret.local，**绝不进仓库**（发布前跑
+    # projects/mosaico_interp/tools/security/scan_secrets.py）。
     ap.add_argument(
         "--mt",
         choices=["local", "official"],

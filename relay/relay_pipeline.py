@@ -62,7 +62,9 @@ ASR_HI_SRC = {x for x in os.environ.get("MOSAICO_ASR_HI_SRC", "").split(",") if 
 # 切到官方：
 #     export MOSAICO_MT_MODE=official
 #     export MOSAICO_MT_KEY=sk-...      # 或者写进上面那两个文件之一
-# 发布/备份/提交前跑 `python relay/check_no_secret.py` 扫一遍。
+# 发布/备份/提交前跑项目自带的扫描器：
+#     python projects/mosaico_interp/tools/security/scan_secrets.py .
+# 它连固件二进制一起扫（--binary build/mosaico_interp.bin），规则也比我这里全。
 MT_MODE = os.environ.get("MOSAICO_MT_MODE", "local").strip().lower()
 
 MT_LOCAL_URL = os.environ.get("MOSAICO_MT_URL", "http://127.0.0.1:8888/v1/chat/completions")
