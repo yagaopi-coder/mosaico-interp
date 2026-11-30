@@ -68,20 +68,27 @@ ASR_MODEL = os.environ.get("MOSAICO_ASR_MODEL", "").strip()
 def _detect_script(text):
     """按字形猜语种，给云端 ASR 用——它不返回判定结果。
 
-    中/日/英这三档靠字形就能分开：有假名是日语，只有汉字是中文，全拉丁是英语。
-    纯数字或空串返回空，让调用方退化到上一句的语言。
+    中/日/英/韩靠字形就能分开：有假名是日语，有谚文是韩语，只有汉字是中文，
+    全拉丁是英语。纯数字或空串返回空，让调用方退化到上一句的语言。
+
+    韩语必须单独识别：谚文既不是汉字也不是假名，原来的实现会把它当成"没有
+    可判特征"放行，于是中文档上来一句韩语也会被当成中文送去翻译。
     """
-    kana = cjk = latin = 0
+    kana = hangul = cjk = latin = 0
     for ch in text:
         code = ord(ch)
         if 0x3040 <= code <= 0x30FF:
             kana += 1
+        elif 0xAC00 <= code <= 0xD7A3 or 0x1100 <= code <= 0x11FF:
+            hangul += 1
         elif 0x4E00 <= code <= 0x9FFF:
             cjk += 1
         elif ch.isascii() and ch.isalpha():
             latin += 1
     if kana:
         return "ja"
+    if hangul:
+        return "ko"
     if cjk:
         return "zh"
     if latin >= 3:
@@ -120,8 +127,17 @@ def _cloud_guard(text, language, duration):
         if script == "en" and len(text) >= 6:
             return text, "lang_mismatch"
     elif language == "en":
+        if script in ("zh", "ja", "ko"):
+            return text, "lang_mismatch"
+    elif language == "ko":
+        # 韩语档目前只在识别层支持（设备还没有韩文字形），走到这里说明是
+        # 别处误配了语言对；按同样规则挡回去，别把汉字当韩语送进翻译。
         if script in ("zh", "ja"):
             return text, "lang_mismatch"
+    # 任何语言档里冒出谚文都要拦：DeepSeek 支持 ko，会自己把韩语认出来，
+    # 但当前语言对没有韩语，译出来是错的。
+    if script == "ko" and language != "ko":
+        return text, "lang_mismatch"
     return text, ""
 # ---------------------------------------------------------------- 翻译后端
 #
