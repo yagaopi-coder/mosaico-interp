@@ -223,7 +223,11 @@ def mt_thinking_wanted():
 MT_URL = MT_LOCAL_URL
 MT_MODEL = MT_LOCAL_MODEL
 
-VOICE_DIR = "/home/bona/relay/voices"
+# piper 音色目录。原来写死 "/home/bona/relay/voices"：换台机器跑中继（笔记本、
+# 别人的电脑）就找不到音色，英文朗读会在回退到 piper 时直接抛异常。
+# 现在默认跟着本文件走，需要放别处就设 MOSAICO_VOICE_DIR。
+VOICE_DIR = os.environ.get("MOSAICO_VOICE_DIR", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "voices")
 
 # 语言注册表已拆到 langs.py（顶层不引 av，echo 模式也能用）。这里 re-export
 # 是老脚本的兼容入口：评测脚本一直按 rp.ASR_PROMPT["zh"] 取提示词。
