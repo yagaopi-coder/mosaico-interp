@@ -77,6 +77,11 @@ NO_SPEECH_DROP = float(os.environ.get("ASR_NO_SPEECH", "0.78"))
 # 只在语言白名单里判语言。曾经把噪声判成僧伽罗语(nn)再按 nn 转写，一段跑了
 # **16.4 秒**，整条链路当场卡死。
 ALLOWED_LANGS = tuple(x for x in os.environ.get("ASR_LANGS", "zh,en,ja").split(",") if x)
+# 语言码归一。粤语必须按 zh 转写**不是**妥协，是正解：实测同一段粤语
+#   language="yue" -> 12645 ms，输出 'This is.'
+#   language="zh"  ->  1443 ms，输出 '这个图纸的公差要确认一下,交期是下个礼拜五。'
+# 也就是 whisper 顺手把粤语写成了普通话书面语——"粤语说、普通话播"要的正是这个。
+LANG_ALIAS = {"yue": "zh", "cmn": "zh", "zh-hk": "zh", "zh-tw": "zh"}
 # whisper 在非语音上最常背的几句：视频尾板 + 字幕组。出现就直接丢。
 HALLU_PHRASES = (
     "点赞", "订阅", "转发", "打赏", "明镜", "点点栏目", "请不吝",
@@ -147,6 +152,7 @@ def _detect(audio, hint):
     except Exception:
         return None, 0.0, (time.monotonic() - t0) * 1000
     ms = (time.monotonic() - t0) * 1000
+    lang = LANG_ALIAS.get(lang, lang)
     if lang not in ALLOWED_LANGS:
         # 噪声/串音会被判成 nn(僧伽罗)、bo(藏)、ii(彝) 这类。按它去转写不光
         # 输出垃圾，还会把编码器拉进长循环——真机日志里见过 asr=16482 ms。
@@ -157,6 +163,33 @@ def _detect(audio, hint):
         # 这时沿用上一句的语言，比赌一个 0.3 的猜测稳。
         return hint, prob, ms
     return lang, prob, ms
+
+
+def _script_ok(text):
+    """文本用的字形是不是我们支持的那几种文字。
+
+    只用来抓"语言判歪了/模型在乱编"（僧伽罗、藏文、彝文那种），不是做字符集
+    洁癖。**假名必须在白名单里**——2026-11-30 这条判据把一整句日语判成乱码丢
+    掉了（`drop='script'`），因为当时只放行了 U+4E00~U+9FFF，而平假名/片假名
+    在 U+3040~U+30FF。以后再加语言先来这里加区间。
+    """
+    odd = 0
+    for c in text:
+        if c.isascii():
+            continue
+        o = ord(c)
+        if (
+            0x4E00 <= o <= 0x9FFF      # CJK 基本区
+            or 0x3400 <= o <= 0x4DBF   # CJK 扩展 A
+            or 0xF900 <= o <= 0xFAFF   # CJK 兼容
+            or 0x3040 <= o <= 0x30FF   # 平假名 + 片假名（含 ー）
+            or 0x3000 <= o <= 0x303F   # CJK 标点（、。「」『』々）
+            or 0xFF00 <= o <= 0xFFEF   # 全角字母数字/标点
+            or 0xAC00 <= o <= 0xD7AF   # 谚文（万一以后加韩语）
+        ):
+            continue
+        odd += 1
+    return odd <= max(2, len(text) * 0.15)
 
 
 def _why_drop(text, prompt, max_ns, dur):
@@ -173,12 +206,7 @@ def _why_drop(text, prompt, max_ns, dur):
     for w in HALLU_PHRASES:
         if w in low:
             return "hallucination"
-    # 假名/僧伽罗/藏文/彝文混进来，说明语言判歪了或模型在乱编
-    odd = sum(
-        1 for c in text
-        if not (c.isascii() or "\u4e00" <= c <= "\u9fff" or c in "，。、？！：；“”‘’（）…—《》·")
-    )
-    if odd > max(2, len(text) * 0.15):
+    if not _script_ok(text):
         return "script"
     # 满段硬切 + 和提示词撞车 = 尾巴上的静音在背稿。
     # 必须同时满足"段很长"和"文本可疑(ns≥0.45)"，否则真人说出同样的词也会被误杀。
