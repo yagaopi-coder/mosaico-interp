@@ -547,9 +547,11 @@ class Interpreter:
             # 提示词，实测「公差」会被听成「考察」。
             prompts = {}
             for code in self.pair:
-                pr = ASR_PROMPT.get(code, "")
-                if pr:
-                    prompts[LANGS[code]["asr"]] = pr
+                # 值可以为空串，但**键必须齐**：服务端拿 prompts 的键当语言检测
+                # 的白名单（语言对限定了范围，检测不该判到对外的语言）。
+                # 2026-11-30 实测：只放有提示词的那种语言时，中英会话里一句
+                # 「我爱你」被判成日语，吐出「おはようございます」。
+                prompts[LANGS[code]["asr"]] = ASR_PROMPT.get(code, "")
             asr = self.asr.transcribe(pcm, "auto", prompts=prompts,
                                       hint=self.last_lang)
         else:

@@ -30,6 +30,7 @@ language=auto 的实现（2026-11-29 定版）：
 import json
 import os
 import pathlib
+import re
 import tempfile
 import time
 import wave
@@ -90,6 +91,17 @@ HALLU_PHRASES = (
 )
 # 满段（7 s 上限）判定：到这个长度还和提示词撞车，就是硬切掉的尾巴在背稿
 LONG_SEG_S = float(os.environ.get("ASR_LONG_SEG", "6.0"))
+# 与提示词连续相同的字数达到这个值就当背稿丢掉。词表里单个术语最长 5 字，
+# 7 字连续相同基本只能是原样抄回来的提示词。
+PROMPT_ECHO_RUN = int(os.environ.get("ASR_PROMPT_ECHO_RUN", "7"))
+# 术语堆判定：文本里 ≥85% 的字来自提示词术语、且命中 ≥3 个，判为回声。
+# 用有标准答案的合成语音实测，真人说话的术语密度在 0.15~0.5 之间。
+TERM_DENSITY = float(os.environ.get("ASR_TERM_DENSITY", "0.85"))
+# 术语重复堆判据只在这个字数以内生效（真机那例 16 字，正常一句话 20 字以上
+# 出现重复术语反而是合理的，比如「这个螺纹孔和那个螺纹孔」）
+TERM_REPEAT_MAX = int(os.environ.get("ASR_TERM_REPEAT_MAX", "20"))
+# 配合"术语重复"用的密度线。真人句里术语占比 0.35~0.5，术语堆 0.62 以上。
+TERM_DENSITY_REP = float(os.environ.get("ASR_TERM_DENSITY_REP", "0.55"))
 
 
 def get_model():
@@ -142,11 +154,18 @@ def health():
     }
 
 
-def _detect(audio, hint):
-    """返回 (语言, 置信度, 耗时毫秒)。判定失败就退回 hint，绝不抛异常。"""
+def _detect(audio, hint, allowed=None):
+    """返回 (语言, 置信度, 耗时毫秒)。判定失败就退回 hint，绝不抛异常。
+
+    `allowed` 是**当前语言对**允许的 ASR 语言码。给定时以它为准，而不是全局
+    ALLOWED_LANGS——2026-11-30 实测：中文对英文的会话里，一句「我爱你」被判成
+    日语（`おはようございます`），因为全局白名单放行了 ja。语言对已经把可选
+    范围收窄了，检测不该越界。
+    """
     model = get_detect_model()
     if model is None:
         return None, 0.0, 0.0
+    allow = tuple(allowed) if allowed else ALLOWED_LANGS
     t0 = time.monotonic()
     try:
         lang, prob, _ = model.detect_language(audio)
@@ -154,11 +173,11 @@ def _detect(audio, hint):
         return None, 0.0, (time.monotonic() - t0) * 1000
     ms = (time.monotonic() - t0) * 1000
     lang = LANG_ALIAS.get(lang, lang)
-    if lang not in ALLOWED_LANGS:
+    if lang not in allow:
         # 噪声/串音会被判成 nn(僧伽罗)、bo(藏)、ii(彝) 这类。按它去转写不光
         # 输出垃圾，还会把编码器拉进长循环——真机日志里见过 asr=16482 ms。
-        # 只认 zh/en/ja，其余一律退回 hint（上一句的语言）。
-        return (hint or "zh"), prob, ms
+        # 再退一步：判出来的语言不在本语言对里，同样退回上一句的语言。
+        return (hint or allow[0]), prob, ms
     if prob < DETECT_MIN and hint:
         # 极短句（"OK"）、纯噪声、两人同时说话时置信度会掉下来。
         # 这时沿用上一句的语言，比赌一个 0.3 的猜测稳。
@@ -193,6 +212,53 @@ def _script_ok(text):
     return odd <= max(2, len(text) * 0.15)
 
 
+def _longest_run(a, b):
+    """a、b 的最长连续公共子串长度（按字符）。
+
+    用来抓"背提示词"：回声是把提示词原样抄回来，必然产生一长串完全相同的字；
+    真人说话只会零星撞上几个术语，凑不出长串。
+    """
+    if not a or not b:
+        return 0
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for ch in a:
+        cur = [0] * (len(b) + 1)
+        for j, bc in enumerate(b, 1):
+            if ch == bc:
+                v = prev[j - 1] + 1
+                cur[j] = v
+                if v > best:
+                    best = v
+        prev = cur
+    return best
+
+
+def _norm(s):
+    """只留字母数字 —— 标点和空格会把公共串切断，比较前先统一去掉。"""
+    return "".join(c for c in s if c.isalnum())
+
+
+def _term_stats(text, prompt):
+    """文本里有多大比例的字落在提示词术语上，以及命中了几个术语。
+
+    用来抓"术语堆"式回声：模型没听到内容时会把词表里的词倒出来，比如
+    「封门, 装备, 车床, 铣床, 车床, 铣床, 打磨」（2026-11-30 真机实测，
+    原音频只有一句「我愛你」）。这种文本术语密度接近 1，而真人说话
+    中间夹着动词和虚词，密度上不去。
+    """
+    terms = [t.strip() for t in re.split(r"[,，、;；]", prompt) if t.strip()]
+    body = _norm(text)
+    if not body or not terms:
+        return 0.0, 0, 0
+    hit = [t for t in terms if t in body]
+    # 计入重复次数：术语堆是「车床, 铣床, 车床, 铣床」这样循环吐，
+    # 真人重复说同一个术语时不会同时堆满这么高的占比。
+    dens = sum(len(t) * body.count(t) for t in hit) / len(body)
+    reps = max((body.count(t) for t in hit), default=0)
+    return dens, len(hit), reps
+
+
 def _why_drop(text, prompt, max_ns, dur):
     """这段文本该不该整段丢掉，返回原因（空串=保留）。
 
@@ -209,15 +275,28 @@ def _why_drop(text, prompt, max_ns, dur):
             return "hallucination"
     if not _script_ok(text):
         return "script"
-    # 满段硬切 + 和提示词撞车 = 尾巴上的静音在背稿。
-    # 必须同时满足"段很长"和"文本可疑(ns≥0.45)"，否则真人说出同样的词也会被误杀。
-    if prompt and dur >= LONG_SEG_S and max_ns >= 0.45:
-        for sent in prompt.replace("！", "。").replace("？", "。").split("。"):
-            sent = sent.strip()
-            if len(sent) < 6:
-                continue
-            if sent in text or text.rstrip("，。、") in sent:
-                return "prompt_echo"
+    # 背稿判定。**不能靠 no_speech_prob**：2026-11-30 用 25 段真实录音实测，
+    # 挂了提示词的无语音段 no_speech_prob 是 0.00（提示词把模型带得"确信有语音"），
+    # 原来那条 `dur>=6 且 ns>=0.45` 的条件一段都没拦住。改用公共子串：
+    # 回声会把提示词原样抄回来，连续撞 PROMPT_ECHO_RUN 个字；真人说话撞不出这么长。
+    if prompt:
+        run = _longest_run(_norm(text), _norm(prompt))
+        if run >= PROMPT_ECHO_RUN:
+            return "prompt_echo"
+        # 术语堆：词序被打乱时公共子串抓不到（「车床, 铣床, 车床, 铣床」最长只连
+        # 2 个字），但密度会露馅。留着长度下限，免得「焊接」「打磨」这种两三个字
+        # 的正常短句被误判。
+        dens, cnt, reps = _term_stats(text, prompt)
+        body = _norm(text)
+        if dens >= TERM_DENSITY and cnt >= 3 and len(body) >= 10:
+            return "prompt_echo"
+        # 术语被**重复**倒出来：模型没听到内容时会把词表里的词循环吐，
+        # 真机那例是「封门, 装备, 车床, 铣床, 车床, 铣床, 打磨」——车床、铣床各两次。
+        # 光看"重复"不够：真人说「这个螺纹孔和那个螺纹孔都要返工」也重复，
+        # 但那种句子术语占比只有 0.5，术语堆能到 0.62。
+        if (reps >= 2 and cnt >= 3 and dens >= TERM_DENSITY_REP
+                and len(body) <= TERM_REPEAT_MAX):
+            return "prompt_echo"
     return ""
 
 
@@ -244,13 +323,21 @@ async def asr(
         text = ""
         drop = ""
         max_ns = 0.0
+        # prompts 的键就是当前语言对的 ASR 语言码（中继保证含齐，值可为空串），
+        # 拿它当检测白名单：语言对已经限定范围了，检测不该判到对外的语言上去。
+        pair_langs = ()
+        if prompts:
+            try:
+                pair_langs = tuple(json.loads(prompts).keys())
+            except Exception:
+                pair_langs = ()
 
         if auto:
             # 先解码一次，判定和转写共用同一份数组，避免重复解码。
             from faster_whisper import decode_audio
 
             audio = decode_audio(path, sampling_rate=16000)
-            guess, prob, detect_ms = _detect(audio, hint)
+            guess, prob, detect_ms = _detect(audio, hint, allowed=pair_langs or None)
             if guess:
                 detected = guess
                 language = guess
