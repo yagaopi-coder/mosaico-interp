@@ -882,15 +882,15 @@ def main() -> None:
     # 设备仍然直连编译期写死的地址。
     ap.add_argument("--discover-port", type=int, default=DISCOVER_PORT)
     ap.add_argument("--no-discovery", action="store_true")
-    # 翻译后端：local=本机 TensorFold（不需要密钥），official=DeepSeek 官方 API。
-    # 在外连不回 168 时切 official；密钥走环境变量 MOSAICO_MT_KEY 或
-    # relay/mt_secret.local，**绝不进仓库**（发布前跑
-    # projects/mosaico_interp/tools/security/scan_secrets.py）。
+    # 翻译后端：official=DeepSeek 官方 API（默认），local=自建 OpenAI 兼容端点
+    # （168 TensorFold / vLLM / 公司网关），不需要云端密钥。
+    # 密钥走环境变量 MOSAICO_MT_KEY 或 relay/mt_secret.local，**绝不进仓库**
+    # （发布前跑 projects/mosaico_interp/tools/security/scan_secrets.py）。
     ap.add_argument(
         "--mt",
         choices=["local", "official"],
         default=None,
-        help="翻译后端；不给就用环境变量 MOSAICO_MT_MODE（默认 local）",
+        help="翻译后端；不给就用环境变量 MOSAICO_MT_MODE（默认 official）",
     )
     ap.add_argument(
         "--mode",

@@ -42,7 +42,8 @@ OFFICIAL_PRESET = {
     "key": "",
 }
 
-# 自建端点的预设值。默认指向本机 TensorFold（168:8888 那套）。
+# 自建端点的预设值——只有用户在「高级」里显式选了自定义端点才会用到。
+# 指向本机 TensorFold（168:8888 那套）；换 vLLM/SGLang/公司网关改这一份就行。
 CUSTOM_PRESET = {
     "mode": MODE_LOCAL,
     "url": "http://127.0.0.1:8888/v1/chat/completions",

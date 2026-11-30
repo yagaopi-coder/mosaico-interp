@@ -28,11 +28,14 @@ SR = 16000
 FRAME_MS = 40
 FRAME_BYTES = SR * 2 * FRAME_MS // 1000  # 1280 B = 40 ms 单声道 s16le
 
-# 换模型只改环境变量，不动代码。线上用 small（8902）：同一批车间口语，small 的
-# 字错率 8.9%，base 19% 左右，代价是 6 s 音频多花约 0.8 s，值得。
-# 8901 仍留着 base，做速度和退化对照。
-ASR_URL = os.environ.get("MOSAICO_ASR_URL", "http://127.0.0.1:8902/asr")
-# 高精度 ASR 端点（medium）。**默认不启用**，机制留着。
+# 换模型只改环境变量，不动代码。
+#
+# 默认就是 DeepSeek 官方。**别在这里留本地地址**：relay_pipeline 可以被评测脚本
+# 单独 import（不走 appconfig），那时这个默认值就是实际生效的值——写成本机
+# 8902 会让"以为在跑云端"的人拿到一堆 asr_error。
+ASR_URL = os.environ.get("MOSAICO_ASR_URL", "https://api.deepseek.com/v1/tools/asr")
+# 下面是**只在 local 模式下才有意义**的双端点机制，云端没有 small/medium 之分，
+# 所以默认留空=跟 ASR_URL 同一个。（历史上 8902 跑 small、8901 跑 base/medium。）
 #
 # 2026-11-30 用 edge 合成带标准答案的长句实测（3 条日语 + 3 条粤语，各跑两轮，
 # 第二轮取值）：
@@ -42,8 +45,10 @@ ASR_URL = os.environ.get("MOSAICO_ASR_URL", "http://127.0.0.1:8902/asr")
 # 粤语这条虽然有收益，**没有上线**：medium 常驻吃 900 MB~1.5 GB，而 DGX Spark 是
 # 统一内存，CPU 侧容器占的和 Qwen3.8-Flash-Next 推理用的是同一池 128 GB（可用只剩
 # 30 GB），为用户明确要求的"不能影响 QW 3.8 Flash Next"，宁可让粤语继续用 small。
-# 用的时候再起容器并设 MOSAICO_ASR_HI_SRC=yue，代码不用改。
-ASR_URL_HI = os.environ.get("MOSAICO_ASR_URL_HI", "http://127.0.0.1:8901/asr")
+# 粤语用的高精度端点（medium）。**默认留空 = 跟 ASR_URL 同一个**：云端根本没有
+# small/medium 之分，写死一个本机 8901 只会让人以为粤语还挂在本地模型上。
+# 要跑本地双端点（8902 small / 8901 medium）就显式设 MOSAICO_ASR_URL_HI。
+ASR_URL_HI = os.environ.get("MOSAICO_ASR_URL_HI", "")
 # 哪些**源语言**走高精度端点，逗号分隔，默认空=全部走 small。
 # 别拿语言对来判：`zh:yue`（普→粤）的 ASR 侧说的是普通话，small 就够；
 # 只有 `yue:zh`（粤→普）的 ASR 侧是粤语。
@@ -52,15 +57,16 @@ ASR_HI_SRC = {x for x in os.environ.get("MOSAICO_ASR_HI_SRC", "").split(",") if 
 # ---------------------------------------------------------------- 云端识别
 #
 # 让"必须自己跑 whisper"不再是前提。三种来源：
-#   local     自己跑 relay/asr_server.py（默认，行为与从前完全一致）
 #   deepseek  DeepSeek 官方 /v1/tools/asr，和翻译同一个 key，¥0.39/小时（五折价）
+#             —— **默认**，21 门语言自动判语种
+#   local     自己跑 relay/asr_server.py（8902 small / 8901 medium），离线可用
 #   openai    任何 OpenAI 兼容的 /audio/transcriptions：Groq（免费额度）、
 #             硅基流动、OpenAI 官方……
 #
 # 代价要说清楚：DeepSeek 这条**不收提示词、不收语言参数**，靠它自己判语种。
 # 也就是说本地那套"车间术语表压字错率"的招在它上面用不了。OpenAI 兼容那条
 # 能吃 prompt 和 language，保留得更完整。
-ASR_PROVIDER = os.environ.get("MOSAICO_ASR_PROVIDER", "local").strip().lower()
+ASR_PROVIDER = os.environ.get("MOSAICO_ASR_PROVIDER", "deepseek").strip().lower()
 ASR_KEY = os.environ.get("MOSAICO_ASR_KEY", "").strip()
 ASR_MODEL = os.environ.get("MOSAICO_ASR_MODEL", "").strip()
 
@@ -142,21 +148,25 @@ def _cloud_guard(text, language, duration):
 # ---------------------------------------------------------------- 翻译后端
 #
 # 两种形态，靠环境变量 MOSAICO_MT_MODE 选：
-#   local     本机 TensorFold（168:8888 的 Qwen3.8-Flash-Next），不需要任何密钥。
-#             家里、公司、以及带 DGX 出去都用这个。
-#   official  DeepSeek 官方 API，需要 api key。在外只带笔记本、连不回 168 时用。
+#   official  DeepSeek 官方 API，需要 api key。**默认**——安装向导只问一把 key，
+#             笔记本、手机热点、出差路上都能用，不依赖任何自有机器。
+#   local     本机/自建 OpenAI 兼容端点（168:8888 的 Qwen3.8-Flash-Next、vLLM、
+#             公司网关都算）。断网、数据不能出院时用。
 #
 # 🔴 密钥绝不写进仓库。按这个顺序找，前两项都不入库：
 #     1) 环境变量 MOSAICO_MT_KEY
 #     2) relay/mt_secret.local          （.gitignore 已排除）
 #     3) ~/.mosaico/mt_key
-# 切到官方：
-#     export MOSAICO_MT_MODE=official
-#     export MOSAICO_MT_KEY=sk-...      # 或者写进上面那两个文件之一
+# 切回自建端点：
+#     export MOSAICO_MT_MODE=local
+#     export MOSAICO_MT_URL=http://<你的端点>:8888/v1/chat/completions
 # 发布/备份/提交前跑项目自带的扫描器：
 #     python projects/mosaico_interp/tools/security/scan_secrets.py .
 # 它连固件二进制一起扫（--binary build/mosaico_interp.bin），规则也比我这里全。
-MT_MODE = os.environ.get("MOSAICO_MT_MODE", "local").strip().lower()
+# 默认 official（DeepSeek 官方）。**别改回 local**：和 ASR 那边同一个理由——
+# 评测脚本、单测会绕过 appconfig 直接 import 本模块，那时这个默认值就是实际
+# 生效的值；停在本机 8888 只会让人以为"翻译已经上云了"却拿到一堆 connection refused。
+MT_MODE = os.environ.get("MOSAICO_MT_MODE", "official").strip().lower()
 
 MT_LOCAL_URL = os.environ.get("MOSAICO_MT_URL", "http://127.0.0.1:8888/v1/chat/completions")
 MT_LOCAL_MODEL = os.environ.get("MOSAICO_MT_LOCAL_MODEL", "Qwen3.8-Flash-Next")
@@ -219,9 +229,13 @@ def mt_thinking_wanted():
     return os.environ.get("MOSAICO_MT_THINKING", "").strip().lower() in ("1", "true", "yes")
 
 
-# 兼容旧名字：评测脚本一直按 rp.MT_URL / rp.MT_MODEL 取。
-MT_URL = MT_LOCAL_URL
-MT_MODEL = MT_LOCAL_MODEL
+# 兼容旧名字：评测脚本一直按 rp.MT_URL / rp.MT_MODEL 取。它必须跟 mt_endpoint()
+# 的口径一致，否则打印出来的"当前翻译端点"是假的（曾经一直显示本机 8888，
+# 而实际请求走的是 DeepSeek 官方）。这里不取 key，只对齐 url/model。
+MT_URL, MT_MODEL = (
+    (MT_OFFICIAL_URL, MT_OFFICIAL_MODEL) if MT_MODE == "official"
+    else (MT_LOCAL_URL, MT_LOCAL_MODEL)
+)
 
 # piper 音色目录。原来写死 "/home/bona/relay/voices"：换台机器跑中继（笔记本、
 # 别人的电脑）就找不到音色，英文朗读会在回退到 piper 时直接抛异常。
