@@ -878,6 +878,15 @@ def main() -> None:
     # 设备仍然直连编译期写死的地址。
     ap.add_argument("--discover-port", type=int, default=DISCOVER_PORT)
     ap.add_argument("--no-discovery", action="store_true")
+    # 翻译后端：local=本机 TensorFold（不需要密钥），official=DeepSeek 官方 API。
+    # 在外连不回 168 时切 official；密钥走环境变量 MOSAICO_MT_KEY 或
+    # relay/mt_secret.local，**绝不进仓库**（见 relay/check_no_secret.py）。
+    ap.add_argument(
+        "--mt",
+        choices=["local", "official"],
+        default=None,
+        help="翻译后端；不给就用环境变量 MOSAICO_MT_MODE（默认 local）",
+    )
     ap.add_argument(
         "--mode",
         choices=["interpret", "echo", "echo-segment", "silent"],
@@ -962,6 +971,20 @@ def main() -> None:
         help="每 5 秒给设备发一条假字幕（格式：原文|译文），用来验证屏幕渲染而不必真说话",
     )
     args = ap.parse_args()
+    # --mt 是环境变量的等价写法，方便"在外临时切官方 API"：写进 os.environ 后，
+    # 后面每次构造 Translator 都会读到（Session 每连接新建，无需重启进程）。
+    if args.mt:
+        os.environ["MOSAICO_MT_MODE"] = args.mt
+    # 启动时把当前后端打出来，但**绝不打印密钥**——这条日志会被 journald 收走。
+    try:
+        from relay_pipeline import MT_MODE as _mt_mode, MT_LOCAL_MODEL as _mt_local, mt_endpoint as _mt_ep
+        _url, _model, _key = _mt_ep()
+        print(f"mt backend: {_mt_mode} model={_model} key={'yes' if _key else 'no'}", flush=True)
+        if _mt_mode == "official" and not _key:
+            print("mt: official 模式但没找到 API key，翻译会全部失败。"
+                  "设 MOSAICO_MT_KEY 或写 relay/mt_secret.local", flush=True)
+    except Exception as exc:  # 打印失败不该挡住服务
+        print(f"mt backend: unknown ({exc!r})", flush=True)
     if args.pair:
         args.pair = "%s:%s" % parse_pair(args.pair)
     elif args.src_lang in ("auto", ""):

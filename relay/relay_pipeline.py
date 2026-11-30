@@ -48,8 +48,70 @@ ASR_URL_HI = os.environ.get("MOSAICO_ASR_URL_HI", "http://127.0.0.1:8901/asr")
 # 别拿语言对来判：`zh:yue`（普→粤）的 ASR 侧说的是普通话，small 就够；
 # 只有 `yue:zh`（粤→普）的 ASR 侧是粤语。
 ASR_HI_SRC = {x for x in os.environ.get("MOSAICO_ASR_HI_SRC", "").split(",") if x.strip()}
-MT_URL = "http://127.0.0.1:8888/v1/chat/completions"
-MT_MODEL = "Qwen3.8-Flash-Next"
+# ---------------------------------------------------------------- 翻译后端
+#
+# 两种形态，靠环境变量 MOSAICO_MT_MODE 选：
+#   local     本机 TensorFold（168:8888 的 Qwen3.8-Flash-Next），不需要任何密钥。
+#             家里、公司、以及带 DGX 出去都用这个。
+#   official  DeepSeek 官方 API，需要 api key。在外只带笔记本、连不回 168 时用。
+#
+# 🔴 密钥绝不写进仓库。按这个顺序找，前两项都不入库：
+#     1) 环境变量 MOSAICO_MT_KEY
+#     2) relay/mt_secret.local          （.gitignore 已排除）
+#     3) ~/.mosaico/mt_key
+# 切到官方：
+#     export MOSAICO_MT_MODE=official
+#     export MOSAICO_MT_KEY=sk-...      # 或者写进上面那两个文件之一
+# 发布/备份/提交前跑 `python relay/check_no_secret.py` 扫一遍。
+MT_MODE = os.environ.get("MOSAICO_MT_MODE", "local").strip().lower()
+
+MT_LOCAL_URL = os.environ.get("MOSAICO_MT_URL", "http://127.0.0.1:8888/v1/chat/completions")
+MT_LOCAL_MODEL = os.environ.get("MOSAICO_MT_LOCAL_MODEL", "Qwen3.8-Flash-Next")
+MT_OFFICIAL_URL = os.environ.get(
+    "MOSAICO_MT_OFFICIAL_URL", "https://api.deepseek.com/v1/chat/completions")
+MT_OFFICIAL_MODEL = os.environ.get("MOSAICO_MT_OFFICIAL_MODEL", "deepseek-chat")
+
+_SECRET_FILES = (
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "mt_secret.local"),
+    os.path.expanduser("~/.mosaico/mt_key"),
+)
+
+
+def read_mt_key():
+    """按 环境变量 > relay/mt_secret.local > ~/.mosaico/mt_key 取密钥。
+
+    只取第一处非空内容，兼容 "MOSAICO_MT_KEY=sk-xxx" 这种 .env 写法。
+    找不到返回空串，让调用方报明确错误，而不是带着空 key 去撞 401。
+    """
+    key = os.environ.get("MOSAICO_MT_KEY", "").strip()
+    if key:
+        return key
+    for path in _SECRET_FILES:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" in line:
+                        line = line.split("=", 1)[1].strip()
+                    if line:
+                        return line.strip().strip('"').strip("'")
+        except OSError:
+            continue
+    return ""
+
+
+def mt_endpoint():
+    """返回 (url, model, key)。只有 official 模式带 key，local 一定是空串。"""
+    if MT_MODE == "official":
+        return MT_OFFICIAL_URL, MT_OFFICIAL_MODEL, read_mt_key()
+    return MT_LOCAL_URL, MT_LOCAL_MODEL, ""
+
+
+# 兼容旧名字：评测脚本一直按 rp.MT_URL / rp.MT_MODEL 取。
+MT_URL = MT_LOCAL_URL
+MT_MODEL = MT_LOCAL_MODEL
 
 VOICE_DIR = "/home/bona/relay/voices"
 
@@ -307,9 +369,18 @@ class AsrClient:
 # ---------------------------------------------------------------- MT
 
 class Translator:
-    def __init__(self, url=MT_URL, model=MT_MODEL):
-        self.url = url
-        self.model = model
+    def __init__(self, url=None, model=None, key=None):
+        # 三个都留 None：默认值在 import 时就算好，会让"切换后端"必须重启进程且
+        # 无法测试。这里每次构造时再解析，环境变量改了立刻生效。
+        auto_url, auto_model, auto_key = mt_endpoint()
+        self.url = url or auto_url
+        self.model = model or auto_model
+        self.key = auto_key if key is None else key
+        # 官方模式没 key 是配置错误，早报比 401 之后再猜好得多。
+        if MT_MODE == "official" and url is None and not self.key:
+            raise RuntimeError(
+                "MOSAICO_MT_MODE=official 但没有找到 API key："
+                "设 MOSAICO_MT_KEY，或写进 relay/mt_secret.local / ~/.mosaico/mt_key")
 
     def translate(self, text, src_lang, dst_lang):
         body = {
@@ -323,12 +394,16 @@ class Translator:
             "temperature": 0,
             "max_tokens": 256,
             "stream": False,
-            # 顶层 enable_thinking 会被忽略，必须塞进 chat_template_kwargs
-            "chat_template_kwargs": {"enable_thinking": False},
         }
+        # chat_template_kwargs 是本机 TensorFold 的私有开关；官方 API 不认它，
+        # 带上会被判成非法字段，所以只在本地后端里加。
+        if MT_MODE != "official" and self.url == MT_LOCAL_URL:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["Authorization"] = "Bearer " + self.key
         req = urllib.request.Request(
-            self.url, data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
+            self.url, data=json.dumps(body).encode(), headers=headers,
         )
         t0 = time.monotonic()
         with urllib.request.urlopen(req, timeout=60) as resp:

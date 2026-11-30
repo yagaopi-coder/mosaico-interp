@@ -40,3 +40,13 @@
 **/.pytest_cache/
 **/.ruff_cache/
 **/.mypy_cache/
+
+# ---- 密钥（绝不入库、绝不进发布包）----
+# 翻译后端的 API key 只放这三个位置之一：环境变量 MOSAICO_MT_KEY、
+# relay/mt_secret.local、~/.mosaico/mt_key。后两个在下面排除。
+# 发布/备份前跑 python relay/check_no_secret.py 自查。
+**/mt_secret.local
+**/mt_key
+**/.env
+**/.env.*
+!**/.env.example
