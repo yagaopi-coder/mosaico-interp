@@ -64,6 +64,7 @@ typedef struct {
     uint32_t tx_bytes;     /**< 已发出字节（含帧头） */
     uint32_t rx_bytes;     /**< 已收到字节（含帧头） */
     uint32_t tx_dropped;   /**< 发送队列满而丢弃的帧数 */
+    uint32_t tx_stalls;    /**< 发送超时（链路在堵但没死）的次数；不再重连 */
     uint32_t bad_frames;   /**< 帧头非法/长度越界次数 */
     uint32_t reconnects;   /**< 重连次数 */
     uint32_t rtt_us;       /**< 最近一次往返时延（按 seq 匹配，仅回环形态有效） */

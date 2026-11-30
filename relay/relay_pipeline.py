@@ -237,8 +237,8 @@ MT_URL, MT_MODEL = (
     else (MT_LOCAL_URL, MT_LOCAL_MODEL)
 )
 
-# piper 音色目录。原来写死 "/home/bona/relay/voices"：换台机器跑中继（笔记本、
-# 别人的电脑）就找不到音色，英文朗读会在回退到 piper 时直接抛异常。
+# piper 音色目录。早先写死过一个绝对路径：换台机器跑中继（笔记本、别人的电脑）
+# 就找不到音色，英文朗读会在回退到 piper 时直接抛异常。
 # 现在默认跟着本文件走，需要放别处就设 MOSAICO_VOICE_DIR。
 VOICE_DIR = os.environ.get("MOSAICO_VOICE_DIR", "").strip() or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "voices")

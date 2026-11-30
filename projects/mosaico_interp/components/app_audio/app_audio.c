@@ -39,16 +39,22 @@ static const char *TAG = "app_audio";
  * 只排空 DMA 深度（约 30~90 ms）就够，排太多等于主动丢掉用户刚说的话。 */
 #define AUDIO_PLAYBACK_SETTLE_MS 60
 /* 句内等下一帧的上限。下行帧 40 ms 一帧，正常间隔就在 40 ms 上下；
- * 超过 140 ms 还没来就算这句播完了，才做 settle + 排空麦克风。
- * 取太短会在句中断流处反复切回采集，取太长等于白白停麦克风。 */
-#define AUDIO_PLAY_STREAM_IDLE_MS 140
+ * 超过这个时间还没来就算这句播完了，才做 settle + 排空麦克风。
+ * 取太短会在句中断流处反复切回采集，取太长等于白白停麦克风。
+ * 局域网 140 ms 够用；公网中继（跨境/移动热点）上 200~400 ms 的停顿很常见，
+ * 140 ms 会让设备把一句话判成两句，中间插进 settle+flush 的 100 ms 静默。 */
+#define AUDIO_PLAY_STREAM_IDLE_MS 200
 #define AUDIO_FLUSH_CHUNKS     2
 /* 统计日志不能进采集内环：UART 一行几十字节要几毫秒，会顶掉 DMA。 */
 #define AUDIO_LOG_FRAMES       250
-/* 下行播放队列深度：40 ms/帧 → 约 320 ms 抖动余量。
- * 中继侧的喂帧节拍只能做到"平均 40 ms"，WiFi 抖动一来必然有几十毫秒空档，
- * 160 ms 太薄，实测会把 DMA 吃空；加到 8 帧后中继先垫 3 帧再按节拍喂。 */
-#define AUDIO_PLAY_QUEUE_DEPTH 8
+/* 下行播放队列深度：40 ms/帧 → 20 帧约 800 ms 抖动余量。
+ * 中继侧的喂帧节拍只能做到"平均 40 ms"，公网一抖就是几十上百毫秒的空档，
+ * 队列浅了必然把 DMA 吃空，听感就是断续。20 帧 × 1282 B ≈ 26 KB，换得回来。 */
+#define AUDIO_PLAY_QUEUE_DEPTH 20
+/* 起播前先垫够帧数：把网络抖动变成"晚一点开口"而不是"播到一半没声"。
+ * 中继每句开头会连发 3 帧垫帧，所以等 5 帧大约只多花 80 ms。 */
+#define AUDIO_PLAY_PREBUFFER      5
+#define AUDIO_PLAY_PREBUFFER_MS   120
 
 typedef struct {
     uint16_t len;
@@ -716,6 +722,14 @@ static void drain_playback(struct app_audio *state, uint32_t chunk)
 {
     set_mode(state, 2);
     const TickType_t idle = pdMS_TO_TICKS(AUDIO_PLAY_STREAM_IDLE_MS);
+    /* 起播垫帧：等队列攒到 PREBUFFER 帧再开口，最多等 PREBUFFER_MS。
+     * 只等不判死，短句（"好""知道了"）凑不满也会照常播。 */
+    const TickType_t pre_start = xTaskGetTickCount();
+    while (!state->stop_requested &&
+           uxQueueMessagesWaiting(state->playq) < AUDIO_PLAY_PREBUFFER &&
+           (xTaskGetTickCount() - pre_start) < pdMS_TO_TICKS(AUDIO_PLAY_PREBUFFER_MS)) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
     while (!state->stop_requested) {
         if (xQueueReceive(state->playq, state->play_out, idle) != pdTRUE) {
             break; /* 空等超时：这一句播完了 */

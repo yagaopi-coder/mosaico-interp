@@ -63,6 +63,10 @@ RTC_NOINIT_ATTR static uint32_t s_trace_stage;
 /* 空闲时 poll 的超时：决定"刚入队"到"真正发出"的最坏附加延迟。 */
 #define TRANSPORT_POLL_IDLE_MS     5
 #define TRANSPORT_MAX_CONSECUTIVE_FAILS 3
+/* 发送连续堵这么久（一次都没成功）才认死链重连。
+ * 判据是"最后一次发送成功"的时间，所以瞬时拥塞不会触发；
+ * 只有对端真的没了（半开连接）才会走到这里。 */
+#define TRANSPORT_TX_DEAD_US       (20LL * 1000 * 1000)
 /* 拨号门：没有 IP 就绝不碰 socket()。
  * lwIP 的 tcpip 线程由 app_network 拉起；在它之前建 socket 会直接踩
  * "Invalid mbox" 断言复位（coredump 已确认）。 */
@@ -523,19 +527,30 @@ static esp_err_t connect_socket(struct app_transport *h)
     return ESP_OK;
 }
 
-static bool send_all(struct app_transport *h, const uint8_t *data, uint32_t len)
+/* 返回 1 = 发完；0 = 这一轮发不动（链路在堵，但连接还活着）；-1 = socket 已死。
+ *
+ * 以前这里只有 true/false：SO_SNDTIMEO 到期也当成"socket 不可用"，于是
+ * 一次几百毫秒的上行拥塞就触发重连——设备要重新拨号、重新 hello、重新等
+ * 首帧，用户听到的是 2~4 秒空白。公网中继上这种瞬时拥塞是常态，不能判死。
+ * 现在把 EAGAIN/EWOULDBLOCK/EINTR 单独摘出来，只丢这一帧，连接留着；
+ * 真死链由 net_task 里"连续 N 秒没有一次发送成功"来判。 */
+static int send_all(struct app_transport *h, const uint8_t *data, uint32_t len)
 {
     uint32_t sent = 0;
     while (sent < len) {
         const int n = send(h->sock, data + sent, len - sent, 0);
         if (n <= 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                h->stats.tx_stalls += 1;
+                return 0;
+            }
             ESP_LOGW(TAG, "send failed (%d, errno=%d)", n, errno);
-            return false;
+            return -1;
         }
         sent += (uint32_t)n;
     }
     h->last_tx_us = now_us();
-    return true;
+    return 1;
 }
 
 static void remember_rtt(struct app_transport *h, uint16_t seq)
@@ -561,8 +576,8 @@ static void match_rtt(struct app_transport *h, uint16_t seq)
     }
 }
 
-/* 尽量多取帧发走；返回 false 表示 socket 已不可用。 */
-static bool flush_tx_queue(struct app_transport *h)
+/* 尽量多取帧发走；返回 1 = 全发完，0 = 链路在堵（连接留着），-1 = socket 已死。 */
+static int flush_tx_queue(struct app_transport *h)
 {
     tx_item_t *item = h->net_scratch; /* 传输任务独占 */
     while (xQueueReceive(h->txq, item, 0) == pdTRUE) {
@@ -571,13 +586,14 @@ static bool flush_tx_queue(struct app_transport *h)
         if (type == APP_PROTO_TYPE_AUDIO_UP) {
             remember_rtt(h, seq);
         }
-        if (!send_all(h, item->data, item->len)) {
+        const int rc = send_all(h, item->data, item->len);
+        if (rc <= 0) {
             bump_dropped(h); /* 半帧已发出，无法回滚，计一次丢弃 */
-            return false;
+            return rc;
         }
         bump_tx(h, item->len);
     }
-    return true;
+    return 1;
 }
 
 static void dispatch_frame(struct app_transport *h, uint8_t type, uint16_t seq,
@@ -727,7 +743,16 @@ static void net_task(void *arg)
         }
 
         TRACE(10);
-        if (!flush_tx_queue(h)) {
+        const int tx_rc = flush_tx_queue(h);
+        if (tx_rc < 0) {
+            drop_link(h);
+            continue;
+        }
+        if (tx_rc == 0 &&
+            now_us() - h->last_tx_us > (int64_t)TRANSPORT_TX_DEAD_US) {
+            /* 一直在堵、而且已经连续很久一帧都没发出去：这才算真死链。 */
+            ESP_LOGW(TAG, "tx stalled >%ds with nothing sent, dropping link",
+                     (int)(TRANSPORT_TX_DEAD_US / 1000000));
             drop_link(h);
             continue;
         }
