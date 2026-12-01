@@ -55,3 +55,9 @@
 # Ideas 发布 ZIP 由 project package 现场生成，不入库；
 # 每次上传的 sha256 记录在草稿回执里。
 dist/
+
+# ---- 2026-12-01 推送前清理 ----
+# 依赖锁的坏副本（11-30 那次 recovery 的残留，可删）
+**/.tmp_dependencies.lock.broken
+# esp-opus 的 C++ 包壳：最终用的是纯 C 的 submodule/esp-opus，这个没用上
+/submodule/esp-opus-encoder/
