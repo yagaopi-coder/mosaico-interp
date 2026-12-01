@@ -45,7 +45,7 @@ python tools/security/scan_secrets.py . --binary build/mosaico_interp.bin
 
 三条都返回 `OK` 才允许上传到乐鑫平台或推公开仓库。
 扫描器规则覆盖：`sk-*` / `AKIA*` / 私钥头 / `*API_KEY="..."` /
-`password="..."` / 内网网段（`111.111.111.*`、`10.10.10.*`、`10.10.20.*`、`100.64.0.*`）/
+`password="..."` / 内网网段（`192.168.1.*`、`10.0.0.*`、`172.16.*.*`）/
 隧道域名（`*.sslip.io`、`*.ts.net`）。
 
 > 白名单只能逐条写进 `tools/security/allowlist.txt`（`路径:规则名`），
