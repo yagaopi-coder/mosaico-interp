@@ -392,7 +392,7 @@ esp_wifi_set_ps(WIFI_PS_NONE);         /* 省电会带几百 ms 收包延迟，�
 - `idf.py build` 不能用：会绕过 mosaico 的 bootloader/分区设置，
   报 `Bootloader binary size 0x6120 too large`。只在想快速查语法时用 `idf.py app`。
 
-### 12.3 实测数字（S31-Mosaico，Bona-Home）
+### 12.3 实测数字（S31-Mosaico，家用 Wi-Fi）
 
 | 指标 | 值 |
 |---|---|

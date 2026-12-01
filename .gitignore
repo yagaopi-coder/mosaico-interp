@@ -61,3 +61,5 @@ dist/
 **/.tmp_dependencies.lock.broken
 # esp-opus 的 C++ 包壳：最终用的是纯 C 的 submodule/esp-opus，这个没用上
 /submodule/esp-opus-encoder/
+# 本机中继地址预设（仓库里只留 relay_presets.sample.json）
+**/relay_presets.local.json

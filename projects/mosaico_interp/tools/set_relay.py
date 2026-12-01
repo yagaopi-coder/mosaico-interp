@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import sys
@@ -28,14 +29,38 @@ from pathlib import Path
 #   tencent  : 境内，上行 31 KB/s 满速，edge-tts 出海使 TTS 慢 300~400 ms
 #   hongkong : 跨境，晚高峰上行只剩 11 KB/s（只有 8.7 帧/s），链路会崩
 #   lan      : 同网段 31 KB/s，但设备一出门就废，只作调试对照
+#
+# ⚠️ 这里只放**示例地址**（RFC 5737 documentation 段，不能真的连）。你自己的
+# 服务器地址写到 relay_presets.local.json（已 gitignore），格式见
+# relay_presets.sample.json。这样仓库可以公开，而本地用起来不用改代码。
 PRESETS = {
-    "tencent": ("101.43.63.135", 8443, "腾讯云（境内，默认）"),
-    "hongkong": ("103.97.179.150", 8780, "香港（出境时用）"),
-    "lan": ("111.111.111.168", 8780, "局域网 168（仅调试对照）"),
+    "tencent": ("203.0.113.10", 8443, "境内云（示例地址）"),
+    "hongkong": ("198.51.100.10", 8780, "香港/境外（示例地址）"),
+    "lan": ("192.0.2.10", 8780, "局域网调试（示例地址）"),
 }
 
 HERE = Path(__file__).resolve()
 CONF = HERE.parents[1] / "main" / "relay_config.local.h"
+LOCAL_PRESETS = HERE.parents[1] / "relay_presets.local.json"
+
+
+def load_local_presets() -> None:
+    """本地私有地址覆盖示例值。文件不存在就用示例（打印时会提示）。"""
+    if not LOCAL_PRESETS.exists():
+        return
+    try:
+        data = json.loads(LOCAL_PRESETS.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"⚠️ {LOCAL_PRESETS.name} 解析失败，忽略：{exc}")
+        return
+    for name, item in data.items():
+        if not isinstance(item, dict):
+            continue
+        host, port = item.get("host"), item.get("port")
+        if not host or not port:
+            continue
+        PRESETS[name] = (str(host), int(port), str(item.get("note", "")))
+
 
 
 def read_current(text: str) -> tuple[str, int]:
@@ -52,12 +77,18 @@ def main() -> int:
     ap.add_argument("port", nargs="?", type=int, help="目标端口（给出 IP 时必填）")
     args = ap.parse_args()
 
+    load_local_presets()
+
     if not CONF.exists():
         raise SystemExit(f"找不到 {CONF}")
 
     text = CONF.read_text(encoding="utf-8")
     cur_host, cur_port = read_current(text)
     print(f"当前中继：{cur_host}:{cur_port}   ({CONF})")
+    if not LOCAL_PRESETS.exists():
+        print(f"提示：没找到 {LOCAL_PRESETS.name}，下面列的是示例地址；"
+              f"把你自己的写进去（格式见 relay_presets.sample.json）")
+
 
     if not args.target:
         print("\n可用预设：")
