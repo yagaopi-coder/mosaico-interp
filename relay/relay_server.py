@@ -272,6 +272,9 @@ class Session(threading.Thread):
         self.cont_ratio = opts.cont_ratio
         self.confirm_ratio = opts.confirm_ratio
         self.noise = 0.0
+        # 底噪冷却期（见 track_noise）：头 1 s 取最小值当种子，别拿第一帧当底噪。
+        self.noise_seed = float("inf")
+        self.noise_warm = 0
         self.rms_max = 0.0
         # ---- 段内自动增益 ----
         self.agc_enabled = not opts.no_agc
@@ -626,7 +629,36 @@ class Session(threading.Thread):
         数字静音帧就把它拽到 0，自适应等于失效。0.05 大约 2 秒收敛，够快也不塌。
         升得极慢（0.002），一句正常说话抬不动它：一抬，这句话剩下的音节就全判成
         静音，句子被切掉半截。
+
+        🔴 2026-12-02 修初值：原来用**第一帧**直接当底噪（`if noise <= 0: noise = level`）。
+        数字静音（rms 恒为 0）给不了初值，那个分支只会一直等，于是"设备先送一段
+        纯静音、再直接说话"时，**第一帧语音就成了底噪**：门槛被抬到语音电平的 2.5 倍，
+        整句前半被判成"无过人声"丢掉。现场日志（香港，2026-12-02）：
+
+            up=22帧 noise=2657      ← 底噪 = 语音电平
+            drop segment: 25帧 无过人声
+            segment #1: 30帧 1.20s  ← 只剩句尾「光洁度不够」
+
+        用户看到的就是"刚接上第一句没反应，或者只译出后半句"。真人对着手机说话，
+        麦克风底噪会把初值掩盖掉，所以这个坑只在"先静音再说话"的输入上露头。
+        现在改成头 WARM 帧取**最小值**：一句话里最静的那一帧才是底噪。
         """
+        # 冷却期：1 s 内只观察不跟踪。
+        WARM_FRAMES = 25
+        if self.noise_warm < WARM_FRAMES:
+            self.noise_warm += 1
+            if level < self.noise_seed:
+                self.noise_seed = level
+            if self.noise_warm == WARM_FRAMES:
+                seed = self.noise_seed
+                if seed <= 0.0:
+                    # 整秒都是数字静音：没有可学的底噪，退到绝对下限
+                    seed = self.rms_floor
+                # 天花板也要有：万一这一秒里全是说话（会话开在句子中间），
+                # 不能被它把底噪顶到语音电平——那样这一句必丢。
+                self.noise = min(seed, self.rms_floor * 8)
+            return
+
         if self.noise <= 0.0:
             self.noise = level
             return
@@ -1015,12 +1047,53 @@ class Session(threading.Thread):
                     "lang": {"from": self.src_lang, "to": self.dst_lang},
                     "pair": self.pair,
                     "pairs": self.pairs,
+                    # 能力位：App 靠它判断"这台中继能不能改密钥"，老中继没有这个字段
+                    # 就是空列表，App 要优雅降级成"只读"。老固件不认识这个键，忽略即可。
+                    "feat": ["set_key", "get_config"],
                 }
             )
         elif kind == "set_pair":
             self.set_pair(obj.get("pair") or "")
+        elif kind == "get_config":
+            self.dev_config_get()
+        elif kind == "set_key":
+            self.dev_config_set(obj)
         else:
             print(f"event {kind}: {json.dumps(obj, ensure_ascii=False)[:160]}", flush=True)
+
+    def dev_config_get(self):
+        """App 读配置：只回掩码，永不回明文密钥。"""
+        if not self.hello_done:
+            return
+        try:
+            import devconfig
+            self.send_event(devconfig.describe())
+        except Exception as exc:
+            print(f"get_config failed: {type(exc).__name__}: {exc}", flush=True)
+            self.send_event({"t": "error", "code": "config_error", "detail": str(exc)})
+
+    def dev_config_set(self, obj):
+        """App 写密钥：校验 → 试调 → 落盘 → 下一会话生效（不重启）。
+
+        必须在 hello 之后：口令是唯一门槛，没握手就不许改配置。
+        """
+        if not self.hello_done:
+            print("set_key ignored: hello not done", flush=True)
+            return
+        try:
+            import devconfig
+            res = devconfig.apply(
+                obj.get("scope") or "mt",
+                obj.get("key") or "",
+                model=(obj.get("model") or "").strip() or None,
+                do_probe=bool(obj.get("probe", True)),
+            )
+            print(f"[{self.addr[0]}:{self.addr[1]}] set_key scope={res.get('scope')} "
+                  f"ok={res.get('ok')} {res.get('key_masked') or res.get('detail')}", flush=True)
+            self.send_event(res)
+        except Exception as exc:
+            print(f"set_key failed: {type(exc).__name__}: {exc}", flush=True)
+            self.send_event({"t": "error", "code": "bad_key", "detail": str(exc)})
 
     def set_pair(self, pair):
         """设备发 set_pair 换语言对。不用重启服务，下一个段就生效。"""

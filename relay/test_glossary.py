@@ -280,5 +280,33 @@ class TestColloquialAliases(unittest.TestCase):
         self.assertNotIn("fit", got)
 
 
+class TestAsrPromptCoversAliases(unittest.TestCase):
+    """ASR 词表要覆盖「口头说法」，否则术语表根本没机会生效。
+
+    2026-12-02 实测教训：原话「**紧**配不行」被 ASR 听成「**锦**配不行」，
+    glossary 匹配不到 → 译成 "The fit won't work"。
+    **术语表只管 MT，救不了 ASR 听错**，所以这里的守卫是必要的。
+    """
+
+    def setUp(self):
+        import langs
+        self.prompt = langs.LANGS["zh"]["prompt"]
+
+    def test_spoken_forms_present(self):
+        for term in ("紧配", "光洁度", "盖套", "止转块"):
+            self.assertIn(term, self.prompt, f"ASR 词表缺「{term}」，会被听错")
+
+    def test_prompt_stays_short(self):
+        """whisper initial_prompt 只吃 224 token，太长会静默截断。"""
+        terms = [t.strip() for t in self.prompt.split(",") if t.strip()]
+        self.assertLessEqual(len(terms), 70, f"词表 {len(terms)} 个，已超预算（<=70）")
+        self.assertLessEqual(len(self.prompt), 700, f"词表 {len(self.prompt)} 字，已超预算（<=700）")
+
+    def test_prompt_is_term_list_not_sentence(self):
+        """必须是逗号分隔的词表：连贯句子会在没人声的段上被原样背出来。"""
+        self.assertNotIn("。", self.prompt)
+        self.assertNotIn("，", self.prompt)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
