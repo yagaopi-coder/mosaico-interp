@@ -1,7 +1,7 @@
 {
   "schema": "mosaico-ideas/project-release/1",
   "project": {
-    "title": "随身译 · 六语双向同传",
+    "title": "随声译 · 六语双向同传",
     "content_type": "software",
     "category_id": 30,
     "tags": [
@@ -24,7 +24,7 @@
     "presentations": {
       "zh-CN": {
         "mode": "generate",
-        "name": "随身译",
+        "name": "随声译",
         "description": "中英日韩法西波六语双向实时互译，外加普粤/粤普两条单向。设备端出双语字幕并朗读译文，主界面一个按钮切换语言方向。需配合可访问的中继 PC（或云主机）。",
         "font": "components/app_ui/ui/fonts/NotoSansSC-Regular.subset.ttf",
         "icon": "assets/release/icon.png"
