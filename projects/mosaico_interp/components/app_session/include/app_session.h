@@ -27,8 +27,10 @@ typedef struct {
     bool     thinking;
 } app_session_subtitle_t;
 
-/** 最多认几个语言对（中英/中日/普粤，留一个余量）。 */
-#define APP_SESSION_PAIRS_MAX 4
+/** 最多认几个语言对。中继现在下发 8 个（中英/中日/普转粤/粤转普/中法/中西/中波/中韩），
+ *  这里必须 ≥8，否则超出部分被静默丢弃——屏幕上永远切不到后四个，
+ *  而且没有任何报错，最难查。加语言时两边一起改。 */
+#define APP_SESSION_PAIRS_MAX 10
 /** 语言对 id 的长度上限："zh:yue" 6 字符 + NUL。 */
 #define APP_SESSION_PAIR_ID_MAX 8
 /** 屏显标签上限："中/英" 的 UTF-8 是 7 字节 + NUL。 */
@@ -49,6 +51,14 @@ esp_err_t app_session_read_subtitle(app_session_handle_t handle, app_session_sub
 
 /** 当前语言对的屏显标签（"中/英"）。没有则给空串。任意任务可调用。 */
 esp_err_t app_session_pair_label(app_session_handle_t handle, char *out, size_t cap);
+
+/** 当前语言对的 id（"zh:fr"），给屏上方向条翻成两个语言全称用。
+ * 没有语言对时给空串并返回 ESP_ERR_INVALID_STATE。任意任务可调用。 */
+esp_err_t app_session_pair_id(app_session_handle_t handle, char *out, size_t cap);
+
+/** 按 id（"zh:fr"）直接选中某个语言对，本地立即生效、不等中继 ack。
+ * 表里没有这个 id 时返回 ESP_ERR_NOT_FOUND，不动当前选择。任意任务可调用。 */
+esp_err_t app_session_select_pair(app_session_handle_t handle, const char *id);
 
 /** 切到下一个语言对，把要发给中继的 id（"zh:ja"）写进 out 并返回 ESP_OK。
  * 只做乐观切换：真正的确认走 pair_ack，收到后以中继为准。

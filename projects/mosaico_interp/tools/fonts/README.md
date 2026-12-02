@@ -43,11 +43,54 @@ ESP-GSP 是**提前编译**框架：`gspc` 在构建期把字形烘成 8 位反�
 
 | 文件 | 作用 |
 |---|---|
-| `components/app_ui/ui/fonts/zh_charset.txt` | UTF-8 字符语料，场景里用 `font_charset_file` 引用 |
-| `components/app_ui/ui/fonts/NotoSansSC-Regular.subset.ttf` | 只有上述字符的静态子集字体，场景里用 `font` 引用 |
+| `components/app_ui/ui/fonts/mosaico_charset.txt` | UTF-8 字符语料，场景里用 `font_charset_file` 引用 |
+| `components/app_ui/ui/fonts/MosaicoSans.subset.ttf` | 只有上述字符的静态子集字体，场景里用 `font` 引用 |
 
 **两者必须由同一次运行生成。** 字符集里有而字体里没有 → `gspc` 报缺字形；反过来只会白占体积。
-所以不要手工改 `zh_charset.txt`。
+所以不要手工改 `mosaico_charset.txt`。
+
+> 历史：M3 之前这两个文件叫 `zh_charset.txt` / `NotoSansSC-Regular.subset.ttf`。
+> 加韩/法/西/波四门语言时换成了现在这套（见下节），旧文件留在目录里备回滚，
+> 场景已不再引用，重编时会当成无用文件、不进固件。
+
+## 多语言：韩文 + 带音标的拉丁文
+
+2026-12-02 起屏上字体是**三颗字体合并**的产物：
+
+| 来源 | 取什么 | 为什么 |
+|---|---|---|
+| `NotoSansSC-Regular.subset.ttf` | 汉字 + 假名 + ASCII | 沿用它，屏上中文的字形与度量一个像素都不变 |
+| `NotoSansKR-Regular` | KS X 1001 的 **2350** 个韩文音节 | 现有字体一个韩文字形都没有，中译韩整行是空框 |
+| `NotoSans-Regular` | `U+00A1–U+017F` + 常用标点 | **关键坑**：Noto Sans SC 与 Noto Sans KR 的拉丁扩展 A 区都只收了一半，恰好缺波兰文的 `ĄąĆćĘęŁłŚśŹźŻż`（实测 98 个字符查不到字形）。法文的 `éàç` 在拉丁补充区，有；波兰文的 `łżś` 在扩展 A，没有 |
+
+**为什么必须合成一颗而不是加第二个字体文件**：GSP 每个控件只有一个 `font` 属性，
+类型是单个路径，**没有 fallback 列表**（`esp-gsp/docs/en/components/label.md` 属性表）。
+而字幕的「译文」那一行随语言对切换要显示汉字（外译中）、韩文（中译韩）、
+带音标的拉丁文（法/西/波的原文行）——一块屏上就一个文本控件。
+
+```bash
+# 先按上一节生成中文子集（zh_charset.txt + NotoSansSC-Regular.subset.ttf）
+# 再合并出屏上字体：
+python tools/fonts/merge_ui_font.py \
+  --kr /path/NotoSansKR-Regular.ttf \
+  --latin /path/NotoSans-Regular.ttf
+```
+
+两颗额外源字体仓库里也不放，从 Google Fonts 拿（SIL OFL 1.1，可再分发）：
+
+```bash
+curl -s 'https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400' | grep -o 'https://fonts.gstatic.com[^)]*'
+curl -s 'https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400'    | grep -o 'https://fonts.gstatic.com[^)]*'
+```
+
+> 不带 UA 请求 CSS 接口拿到的是 **完整 TTF**；带 `Mozilla` UA 会给你按 unicode-range
+> 切成上百个 woff2 分片，那玩意儿没法用。
+
+韩文字表的来源：`merge_ui_font.py` 直接用 Python 内置的 `euc_kr` 编解码器枚举
+KS X 1001 双字节区，取出 2350 个预组合音节——这就是韩国标准里"常用字"的定义，
+覆盖日常文本约 99.9%。**不依赖外部词表**。2350 之外的生僻音节在屏上是空白。
+
+体积：10535 字形，烘焙后约 **3.63 MB**，`ui_apps` 分区 9 MB，够。
 
 ## 重新生成
 

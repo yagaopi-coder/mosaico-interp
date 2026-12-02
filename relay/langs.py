@@ -51,6 +51,7 @@ LANGS = {
         "tts": ("piper", "en_US-lessac-medium"),
         # 英文方向必须留空：挂中文提示词会把英文硬拽成中文（ERP 那台踩过）
         "prompt": "",
+        "script": "latin",
     },
     "ja": {
         "asr": "ja",
@@ -103,7 +104,60 @@ LANGS = {
         "prompt": "",  # 复用 zh 的提示词（ASR 那边语言码也是 zh）
         "yue_hint": tuple("嘅咗唔冇喺哋乜嘢睇揾嗰啲佢咁噉嚟攞瞓"),
     },
+
+    # ---------------------------------------------------------------- M3 新增四门
+    #
+    # 2026-12-02 实测（腾讯云中继，DeepSeek /v1/tools/asr，edge 合成音频喂进去）：
+    #   法语    2/2 逐字一致   817 / 857 ms
+    #   西班牙语 2/2 逐字一致   790 / 818 ms
+    #   波兰语  3/3 逐字一致   926 / 798 / 1073 ms
+    #   韩语    2/2 命中 4/4   829 / 927 ms（一句差 1 字：전에→전의）
+    # 车间术语（公差/图纸/加工/交期）都没被带偏，延迟与中文 P50 791 ms 同量级。
+    #
+    # 字形已验证在 DejaVuSans 里：法语 32/32、西语 16/16、波兰语 18/18 全有，
+    # 所以这三门**设备侧零字形工作量**。韩语谚文不在任何现有字库里，要单独造子集。
+    "fr": {
+        "asr": "fr",
+        "name": "French",
+        "label": "Français",
+        "tts": ("edge", "fr-FR-DeniseNeural"),
+        # 拉丁语族一律不给中文提示词：挂上会把法语硬拽成中文（en 就是这么踩的）。
+        # DeepSeek 云端本来不收提示词，这条只在切回本地 whisper 时才生效。
+        "prompt": "",
+        "script": "latin",
+    },
+    "es": {
+        "asr": "es",
+        "name": "Spanish",
+        "label": "Español",
+        "tts": ("edge", "es-ES-ElviraNeural"),
+        "prompt": "",
+        "script": "latin",
+    },
+    "pl": {
+        "asr": "pl",
+        "name": "Polish",
+        "label": "Polski",
+        "tts": ("edge", "pl-PL-ZofiaNeural"),
+        "prompt": "",
+        "script": "latin",
+    },
+    "ko": {
+        "asr": "ko",
+        "name": "Korean",
+        "label": "한국어",
+        "tts": ("edge", "ko-KR-SunHiNeural"),
+        # 中文提示词会把韩语也带偏，而且云端不收；留空。
+        "prompt": "",
+        "script": "hangul",
+    },
 }
+
+# 拉丁语族：它们和英文共用一套字母，_detect_script() 一律返回 "en"，
+# 所以**方向不能靠字形判**，只能靠"语言对里哪一侧是拉丁语言"折返（见
+# relay_pipeline.Interpreter._refine_src）。这里用 script 字段自动派生，
+# 不要写死成 {"en","fr","es","pl"}——加语言时会忘。
+LATIN_LANGS = {k for k, v in LANGS.items() if v.get("script") == "latin"}
 
 # 粤语没有独立提示词，借用中文那份（ASR 语言码一样），但要在取用时明确指到 zh
 for _k in ("yue",):
@@ -124,6 +178,19 @@ PAIRS = [
     # 又翻回粤语播出去，等于没翻译。所以拆成两条单向，由用户在屏上明确选。
     {"id": "zh:yue", "label": "普 → 粤", "oneway": True},
     {"id": "yue:zh", "label": "粤 → 普", "oneway": True},
+
+    # ---- M3 新增四门 ---------------------------------------------------
+    #
+    # 法/西/波 与英文共用拉丁字母，_detect_script() 一律返回 "en"，所以**不能**
+    # 像中日那样靠字形判方向。但它们也**不用拆成单向**：只要语言对里有一侧是
+    # 非英文的拉丁语言，_refine_src() 就把 "en" 折回那一侧——zh:fr 里说英文的
+    # 概率远低于说法语，而且就算真说了英文，MT 也能照译，不会吐错语言。
+    # 这一条让"以后再加任何拉丁语言"都是零成本：加 LANGS 一条 + 这里一行。
+    {"id": "zh:fr", "label": "中 ⇄ 法"},
+    {"id": "zh:es", "label": "中 ⇄ 西"},
+    {"id": "zh:pl", "label": "中 ⇄ 波"},
+    # 韩语有谚文，字形能分开（detected 直接是 "ko"），和 zh:en 一样双向可用。
+    {"id": "zh:ko", "label": "中 ⇄ 韩"},
 ]
 DEFAULT_PAIR = "zh:en"
 # 单向语言对：第一个永远是"说话方"，不自动判方向。

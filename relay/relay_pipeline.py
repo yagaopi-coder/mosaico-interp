@@ -142,6 +142,12 @@ def _cloud_guard(text, language, duration):
     elif language == "en":
         if script in ("zh", "ja", "ko"):
             return text, "lang_mismatch"
+    elif language in LATIN_LANGS:
+        # 法/西/波兰语：和英文同为拉丁文字，护栏规则也一样——回来是汉字、
+        # 假名或谚文就说明云端跑偏了，挡掉。字符密度那条上面已经按 script
+        # 分了档（拉丁文字走 30，不拿中文的 14 去量），这里不用再管。
+        if script in ("zh", "ja", "ko"):
+            return text, "lang_mismatch"
     elif language == "ko":
         # 韩语档目前只在识别层支持（设备还没有韩文字形），走到这里说明是
         # 别处误配了语言对；按同样规则挡回去，别把汉字当韩语送进翻译。
@@ -257,6 +263,7 @@ from langs import (  # noqa: E402
     DEFAULT_PAIR,
     LANGS,
     LANG_NAME,
+    LATIN_LANGS,
     ONEWAY,
     PAIRS,
     VOICES,
@@ -454,8 +461,9 @@ class AsrClient:
         if ASR_PROVIDER == "openai":
             if ASR_MODEL:
                 fields.append(("model", ASR_MODEL))
-            # whisper 系只认这几种语言码；yue 不在其中，交给它自己判
-            if lang_hint in ("zh", "ja", "en"):
+            # whisper 系只认这几种语言码；yue 不在其中，交给它自己判。
+            # fr/es/pl/ko 是 whisper 认的正式语言码，M3 加四门时补上。
+            if lang_hint in ("zh", "ja", "en", "ko", "fr", "es", "pl"):
                 fields.append(("language", lang_hint))
             # 术语表在云端同样能压字错率，别因为换后端就丢掉
             if prompt:
@@ -913,17 +921,28 @@ class Interpreter:
         return b
 
     def _refine_src(self, src_lang, text):
-        """普通话/粤语这一对分不出方向：whisper 把两种话都写成 zh。
+        """把 ASR 判出来的语种纠正到语言对里实际的那一门。
 
-        只能看文本特征——粤语口语转写出来会留下「嘅咗唔冇喺哋」这类字，普通话
-        基本不会用。命中就判成粤语，否则按普通话。语言对里没有 yue 时原样返回。
+        两种需要纠正的情况：
+
+        1) **普通话/粤语分不开**：whisper 把两种话都写成 zh，只能看文本特征——
+           粤语口语转写会留下「嘅咗唔冇喺哋」这类字，普通话基本不用。
+        2) **拉丁语族全被当成英文**：_detect_script() 只认"是不是拉丁字母"，
+           法/西/波兰语和英文共用一套字母，一律返回 "en"。这里折回语言对里
+           那个非英文的拉丁语言。zh:fr 里说英文的概率远低于说法语；就算真说了
+           英文，MT 也照译，不会吐错语种。语言对里没有拉丁语言时原样返回，
+           所以 zh:en / zh:ja / zh:ko 的行为一个字节都没变。
         """
-        if "yue" not in self.pair or src_lang != "zh":
-            return src_lang
-        hint = LANGS["yue"].get("yue_hint") or ()
-        if any(ch in text for ch in hint):
-            return "yue"
-        return "zh"
+        if "yue" in self.pair and src_lang == "zh":
+            hint = LANGS["yue"].get("yue_hint") or ()
+            if any(ch in text for ch in hint):
+                return "yue"
+            return "zh"
+        if src_lang in ("", "en"):
+            for code in self.pair:
+                if code != "en" and code in LATIN_LANGS:
+                    return code
+        return src_lang
 
     def run(self, pcm, emit=None, on_audio=None):
         """跑完整条链，返回统计。

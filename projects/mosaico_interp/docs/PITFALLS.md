@@ -207,3 +207,168 @@ Windows 下配不了（`Cannot configure port`）。
 
 只写 app 分区（`0x210000`），不碰 bootloader：bootloader 是 `0x6120 > 0x6000` 的
 既有超限问题，动它风险不成比例。
+
+---
+
+## 13. 加语言时两个"看不见的缺字"：字体没 fallback，Noto 也缺波兰文字母
+
+**现象**：中继侧四门语言（法/西/波/韩）全部验证通过、设备侧标签也改好了，
+但拿合并前的字体在本地渲染一遍，`déjà arrivée` 里的 `é`、`dotarł już` 里的 `ł`、`ż`
+全是**空方框**；韩文整行都是空框。
+
+**两条独立的原因，都只能靠"先渲染一遍"发现**：
+
+1. **GSP 每个控件只有一个 `font`，没有 fallback 列表。**
+   `esp-gsp/docs/en/components/label.md` 属性表里 `font` 的类型就是单个 `path`。
+   而字幕的「译文」那一行随语言对切换要显示汉字、韩文、带音标的拉丁文——
+   一块屏上就一个文本控件。所以**必须合成一颗字体**，不能加第二个文件。
+   合成脚本：`tools/fonts/merge_ui_font.py`。
+
+2. **Noto Sans SC 与 Noto Sans KR 的拉丁扩展 A 区都只收了一半。**
+   实测两颗字体对 `U+0100–U+017F` 都缺 **98** 个字符，缺的正是
+   `ĄąĆćĘęŁłŚśŹźŻż` 这些波兰文/中欧字母（`Óó Ńń` 反而有，因为在拉丁补充区）。
+   法文的 `éàç` 在 `U+00A1–U+00FF`，有；**波兰文的 `łżś` 在扩展 A，没有**。
+   补法：再吃一颗 `Noto Sans`（就是它们拉丁部分的同一套设计）补 233 个字符。
+
+**为什么之前会误判"法/西/波不用动字库"**：那次核对的是 `DejaVuSans.ttf`
+（UI 小标签和数字用的那颗），它确实波兰文 18/18 全覆盖。但**字幕那一行用的是
+NotoSansSC 子集**，两颗字体不是一回事。查字库覆盖必须查**实际被引用的那颗**。
+
+**纪律**：加语言后先在本地用 PIL 把真句子渲成 PNG 看一眼，再去编译。
+烘字模一次几分钟、刷机又要按 BOOT 键，肉眼确认是最便宜的一道闸。
+
+---
+
+## 14. `APP_SESSION_PAIRS_MAX` 太小会静默截断语言对
+
+`app_session.h` 里 `APP_SESSION_PAIRS_MAX` 原为 **4**，中继 `langs.py` 加到 8 个语言对后，
+超出部分在 `parse_hello()` 里被 `while (... && n < APP_SESSION_PAIRS_MAX)` 直接丢掉：
+**不报错、不告警，屏上就是切不到后四个**，日志里也看不出异常。
+这种"上限比数据小"的截断是最难查的一类，因为它表现得像一个 UI bug。
+
+现在改成 10（8 个在用 + 2 个余量），并在头文件里写明"加语言时两边一起改"。
+
+---
+
+## 15. UI 首帧任何一个 setter 失败，整块屏冻结（2026-12-02 事故）
+
+**症状**（用户视角，三条同时出现，看起来像三个独立 bug）：
+
+- 右上角永远显示「连接中」，链路明明已经通了
+- 说话有反应、中继日志里 `seg #N zh->en ... -> '...'` 成功，但**屏上永远没有译文**
+- 点语言抽屉里的选项，中继日志有 `pair -> zh:fr`，**屏上胶囊一个字都不变**
+
+**根因**：`app_ui_create()` 里有这么一段——
+
+```c
+paint(state, &initial);                  /* 首帧 */
+esp_gsp_err_t err = state->last_error;   /* 首帧任一 setter 失败都写进这里 */
+if (err != ESP_GSP_OK) { free(state); return err; }   /* ← 整个 UI 报废 */
+```
+
+而 `main.c` 拿到错误直接 `return`。于是**渲染定时器从来没被创建**，屏幕永远停在
+`main.json` 烤进去的静态首帧：`conn_text` 初始文本是「连接中」、字幕初始是空、
+胶囊初始是「中文/英语」。三个"症状"其实是同一件事。
+
+**纪律**：
+
+1. 首帧的单个 setter 失败**不能**当致命错误。只记错误码给诊断页，定时器照常起。
+   一个控件写不进去，不该让整块屏陪葬。
+2. `esp_gsp_component_set_color_rgb888()` 对 `container` 未必成立——文档要求
+   "canonical color property or a legacy color binding"，而 `container` 的
+   `bg_color` 不一定是。**改色要探一次，失败就永久停手**，别每 100 ms 白试。
+3. 静态首帧的文字会骗人。凡是运行时会变的文案，**初始值要设成中性且不自相矛盾**
+   （例：状态灯初始灰 + 「未连接」，别设绿 + 「连接中」），这样即使刷新挂了，
+   用户看到的也不会是假信息。
+
+---
+
+## 16. 刷机不用按 BOOT 了：软复位的"假失败"（2026-12-02）
+
+```bash
+esptool -c esp32s31 -p COM4 --before default-reset --after no-reset chip-id
+```
+
+**这条命令会报 `PermissionError(13, '设备不识别此命令')` 并以退出码 1 结束，
+但它已经把芯片复位进 ROM 下载模式了。** 随后设备以 `PID_303A:0020` / COM6 出现。
+
+配套两条，缺一就失败：
+
+- **复位后要马上刷**（约 1.2 s 内）。等太久内置 bootloader 会超时启动应用，
+  端口又变回 `PID_4002` 的 COM4/COM5，刷不了。
+- 🔴 **但"马上"不等于"立刻"**：COM6 的 PnP 节点比复位慢半拍，脚本里紧接着
+  调用会报 `Could not open COM6 … 系统找不到指定的文件`。这不是没复位成功。
+  正确做法是**轮询等 COM 号出现**（≤10 s，150 ms 一次），等端口不算"查设备状态"，
+  不会把芯片踢回应用模式。判据要写 `Name -match 'COM\d+'`——刚出现的 PnP
+  节点 `Name` 可能是空的，只按 `DeviceID` 匹配会拿到空字符串。
+- 刷下载模式的 COM6 时必须加 **`--before no-reset`**。默认的 `default-reset`
+  会对刚进下载模式的芯片再拉一次 DTR/RTS，把它踢回应用模式。
+- 结尾的 `Cannot configure port … OSError(22)` 是 `--after hard-reset` 把端口
+  自己弄没了造成的，**退出码 1 不必管**，此时 `Hash of data verified` 已经打过了。
+
+```bash
+# 完整两步
+esptool -c esp32s31 -p COM4 --before default-reset --after no-reset chip-id   # 报错是对的
+esptool -c esp32s31 -p COM6 -b 460800 --before no-reset --after hard-reset \
+        write-flash --flash-mode dio --flash-freq 80m \
+        0x210000 build/mosaico_interp.bin 0x600000 build/ui_apps.bin
+```
+
+---
+
+## 17. GSP：有 `bind` 才生成 `<name>_set_text()`
+
+给控件加 `name` 只生成 `..._get_info()`；**要生成 `..._set_text()` 必须同时给
+`bind`**。少了这行，C 侧调用会报
+`implicit declaration of function 'xxx_set_text'; did you mean 'xxx_get_info'?`
+
+（`..._set_text()` 这个 veneer 是按 `name` 生成的，`bind` 叫什么无所谓；
+但 **label / button / container 对 bind 的歧义程度不一样，见下一条**。）
+
+---
+
+## 18. GSP：button / container 只写 `bind` 是**歧义的**，必须给 `bind_target`
+
+label 只有 text 一个动态家族，写 `"bind":"status"` 就够了。button 同时有
+`bg_color`（dynamic）和 `text`（dynamic），container 也有 `bg_color` 和 `text`——
+**gspc 猜不出你要绑哪一个，就干脆一个都不生成**。
+
+后果极其隐蔽：生成的头里**没有** `GSP_OBJ_<NAME>_TEXT` / `_COLOR`，
+于是 `esp_gsp_component_set_text(gsp, GSP_OBJ_KEY_<NAME>, …)` 和
+`esp_gsp_component_set_color_rgb888(…)` **每帧返回非 OK，且不打任何日志**。
+如果 C 侧又是"成功才更新缓存"的写法，就成了**永久重试、永久失败、屏上一动不动**。
+
+2026-12-02 实机两个症状都是这一条：
+
+| 症状 | 控件 | 缺的东西 |
+|---|---|---|
+| 语言方向按钮一直显示场景里烤进去的「中英」，切中法不变 | `chip_src` (button) | `bind` + `bind_target:"text"` |
+| 「已连接」旁边永远是灰点 | `conn_dot` (container) | `bind` + `bind_target:"color"` |
+
+正确写法（照抄官方 examples/scenarios 里的 button）：
+
+```json
+{ "type": "button", "name": "chip_src",
+  "bind": "chip_src_text", "bind_target": "text" }   // ← 生成 GSP_OBJ_CHIP_SRC_TEXT
+
+{ "type": "container", "name": "conn_dot",
+  "bind": "conn_dot_color", "bind_target": "color" } // ← 生成 GSP_OBJ_CONN_DOT_COLOR
+```
+
+生成之后 C 侧优先用 typed veneer（编译期就能发现少了 bind）：
+
+```c
+gsp_interp_chip_src_set_text(state->ui, pair_lbl);        // 不要再用 esp_gsp_component_set_text
+gsp_interp_conn_dot_set_color_rgb888(state->ui, 0x3DDC97); // 不要再用 ..._set_color_rgb888
+```
+
+**验收方法**：`grep GSP_OBJ_<NAME>_TEXT build/esp-idf/app_ui/gsp_gen_bundle/scene0/interp_objects.h`
+—— grep 不到就是没生成，别去猜运行期为什么不动。
+
+**自检提示**：这类失败是静默的，所以每个 `set_*` 的 else 分支都该
+`ESP_LOGW` 一次（并在 main.c 里 `esp_log_level_set("<component>", ESP_LOG_WARN)`，
+因为本工程把 `*` 设成了 `ESP_LOG_NONE`）。开机第一帧一定会走一次
+setter（内部哨兵值与真实值不同），所以"日志里没有这条 W"本身就是
+"setter 成功了"的证据——2026-12-02 就是这么在没有触摸屏操作的情况下
+验证修复的。
+

@@ -3,6 +3,7 @@
 #include "app_session.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -198,6 +199,20 @@ esp_err_t app_session_create(app_session_handle_t *out_handle)
         return ESP_ERR_NO_MEM;
     }
     s->mux = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+    /* 🔴 内置默认语言对表：别等中继下发。
+     * 2026-12-02 实机踩到——设备没连上中继时 pair_count=0，UI 拿到的 pair_id 是空串，
+     * 两个方向胶囊被写成空白，用户看到的是"没有语言显示"而且找不到地方点。
+     * 设备本来就知道自己支持哪几门语言，默认表放这里，中继的 hello_ack 到了再覆盖。 */
+    static const char *const k_builtin_pairs[] = {
+        "zh:en", "zh:ja", "zh:ko", "zh:fr", "zh:es", "zh:pl", "zh:yue", "yue:zh",
+    };
+    const size_t builtin_n = sizeof(k_builtin_pairs) / sizeof(k_builtin_pairs[0]);
+    for (size_t i = 0; i < builtin_n && i < APP_SESSION_PAIRS_MAX; i++) {
+        snprintf(s->pairs[i], APP_SESSION_PAIR_ID_MAX, "%s", k_builtin_pairs[i]);
+    }
+    s->pair_count = (uint8_t)(builtin_n < APP_SESSION_PAIRS_MAX ? builtin_n
+                                                              : APP_SESSION_PAIRS_MAX);
+    s->pair_idx = 0;
     *out_handle = s;
     return ESP_OK;
 }
@@ -223,6 +238,22 @@ static const char *pair_display(const char *id)
     }
     if (strcmp(id, "yue:zh") == 0) {
         return "粤转普";
+    }
+    /* 双向对用「/」，单向对用「转」——沿用中/英、中/日 与 普转粤 的既有写法，
+     * 用户一眼能分出「点一下会反过来」和「只能一个方向」。
+     * 法/西/波/韩 四个字都在 zh_charset.txt 里，已随 ui_apps.bin 烘进屏上字库，
+     * 不需要重烘字库（重烘才会动 9 MB 的 ui_apps 分区）。 */
+    if (strcmp(id, "zh:fr") == 0) {
+        return "中/法";
+    }
+    if (strcmp(id, "zh:es") == 0) {
+        return "中/西";
+    }
+    if (strcmp(id, "zh:pl") == 0) {
+        return "中/波";
+    }
+    if (strcmp(id, "zh:ko") == 0) {
+        return "中/韩";
     }
     return id;
 }
@@ -420,6 +451,43 @@ esp_err_t app_session_pair_label(app_session_handle_t handle, char *out, size_t 
     }
     out[i] = '\0';
     return ESP_OK;
+}
+
+esp_err_t app_session_pair_id(app_session_handle_t handle, char *out, size_t cap)
+{
+    if (!handle || !out || cap < APP_SESSION_PAIR_ID_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out[0] = '\0';
+    taskENTER_CRITICAL(&handle->mux);
+    const bool have = handle->pair_count > 0;
+    if (have) {
+        memcpy(out, handle->pairs[handle->pair_idx], APP_SESSION_PAIR_ID_MAX);
+    }
+    taskEXIT_CRITICAL(&handle->mux);
+    /* 没有语言对时给空串而不是报错：屏上方向条留空比显示一个假语言好。 */
+    return have ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+/** 按 id 直接选中某个语言对。
+ * UI 的抽屉是"点哪个就是哪个"，不是"切下一个"——必须能跳着选。
+ * 本地先生效，不等中继 ack：中继没连上时用户至少能看到方向变了。 */
+esp_err_t app_session_select_pair(app_session_handle_t handle, const char *id)
+{
+    if (!handle || !id || id[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    taskENTER_CRITICAL(&handle->mux);
+    for (uint8_t i = 0; i < handle->pair_count; i++) {
+        if (strcmp(handle->pairs[i], id) == 0) {
+            handle->pair_idx = i;
+            err = ESP_OK;
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&handle->mux);
+    return err;
 }
 
 esp_err_t app_session_cycle_pair(app_session_handle_t handle, char *out, size_t cap)

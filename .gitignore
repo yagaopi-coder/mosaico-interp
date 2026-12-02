@@ -63,3 +63,8 @@ dist/
 /submodule/esp-opus-encoder/
 # 本机中继地址预设（仓库里只留 relay_presets.sample.json）
 **/relay_presets.local.json
+
+# ---- 2026-12-02 推送前清理 ----
+# 改 main.json 前留的手工备份（main.json.bak_20261202_prechipbind 这种）。
+# 场景是 9 MB 二进制的编译期输入，备份留着方便回滚，但**不该进公开仓库**。
+**/*.bak_20*

@@ -79,6 +79,12 @@ esp_err_t app_display_init(esp_gsp_esp_lcd_config_t *out_config)
     };
     ESP_RETURN_ON_ERROR(board_display_init(&config.display), TAG, "display initialization");
     ESP_RETURN_ON_ERROR(board_touch_init(&config.touch), TAG, "touch initialization");
+    /* 明确用轮询，不用 AUTO。
+     * 2026-12-02 实机：AUTO 下屏上所有点击都没反应。这块 BSP 的触摸没有引出
+     * INT 线给 GSP 用，AUTO 很可能是按"有中断"去配的，于是永远等不到唤醒。
+     * 轮询模式是 M1 时代手工读触摸用的同一套 esp_lcd_touch_read_data()，
+     * 那条路当时是通的，所以这里直接钉死轮询。 */
+    config.touch_input_mode = ESP_GSP_TOUCH_INPUT_POLLING;
     *out_config = config;
     return ESP_OK;
 }

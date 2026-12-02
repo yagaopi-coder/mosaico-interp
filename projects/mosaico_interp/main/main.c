@@ -112,6 +112,9 @@ static void pull_audio_telemetry(void *ctx, app_ui_telemetry_t *out)
     out->level_pct = stats.level_pct;
     out->mode = stats.mode;
     out->error_code = stats.init_error;
+    /* Wi-Fi 状态单独报：设备被拿到没有凭据的网段时，链路会永远停在 CONNECTING，
+     * 屏上必须说出"是没网"而不是含含糊糊的"连接中"。 */
+    out->net_ready = app_network_ready();
 
     app_transport_stats_t link;
     if (application.link && app_transport_read_stats(application.link, &link) == ESP_OK) {
@@ -121,9 +124,12 @@ static void pull_audio_telemetry(void *ctx, app_ui_telemetry_t *out)
         out->drops = link.tx_dropped + stats.play_drops;
     }
 
+    /* 方向芯片显示的是两个独立短标签（"中文" / "法语"），所以这里交出去的是
+     * "zh:fr" 这种 id，由 app_ui 自己查表拆开。以前交 display_label（"中/法"）
+     * 是给单个标签用的，拆不动。 */
     if (application.session) {
-        app_session_pair_label(application.session, out->pair_text,
-                               sizeof(out->pair_text));
+        app_session_pair_id(application.session, out->pair_id,
+                            sizeof(out->pair_id));
     }
 
     app_session_subtitle_t sub;
@@ -137,61 +143,40 @@ static void pull_audio_telemetry(void *ctx, app_ui_telemetry_t *out)
     }
 }
 
-/* ---- 触摸切语言对 --------------------------------------------------
- * 屏幕右上角显示当前语言对（中/英、中/日、普/粤），点一下就切下一个。
+/* ---- 语言对切换 ----------------------------------------------------
+ * 屏上的语言抽屉是 GSP 原生控件（drawer + button），触摸由 GSP 自己派发——
+ * esp_gsp_esp_lcd_start() 已经把 touch 句柄交给它了。这里只接一条回调：
+ * "用户在抽屉里选定了哪个语言对"，翻成 set_pair 事件发给中继。
  *
- * 为什么不建 GSP 里的按钮：GSP 是构建期烘死场景的，加交互元素要改场景 JSON 并
- * 重烘整包（21 k 字形已经要烘几分钟），而且触摸事件还要再走一遍它的派发。
- * 这里直接读触摸控制器：代价是 60 ms 一次的 I2C 轮询，好处是加语言不动场景。
- *
- * 命中区域取右上角 150×96（含标签周围留白）：480×480 的屏上这块不与字幕
- * 和电平条重叠，误触概率最低。 */
-#define TOUCH_POLL_MS 60
-#define TOUCH_HIT_X_MIN 300
-#define TOUCH_HIT_Y_MAX 96
-/* 两次切换的最小间隔。2026-11-30 真机日志里出现过两秒内 `pair -> zh:ja`
- * 紧跟 `pair -> zh:yue`：一次点击被算成两次，用户想切「中/日」却落在「普→粤」，
- * 于是他说日语时按粤语处理，听着像"日语没译成中文"。按下沿去抖挡不住这种
- * 抬起-再按下 的抖动，再加一道时间闸。 */
-#define TOUCH_MIN_GAP_MS 450
-
-static void cycle_language_pair(void)
+ * 2026-12-02 之前这里是 main.c 起的一个 60 ms 轮询任务，手动读触摸控制器并判断
+ * 右上角热区（那时场景里没有任何交互控件）。现在 GSP 也要读同一个 touch 句柄，
+ * 两边同时读会抢事件，所以轮询任务已删除。
+ * 🔴 加交互控件之后就不要再手工读触摸了，否则会出现"点一下偶尔没反应"。 */
+static void on_pair_selected(void *ctx, const char *pair_id)
 {
-    if (!application.session || !application.link) {
+    (void)ctx;
+    if (!pair_id || pair_id[0] == '\0') {
         return;
     }
-    char next[APP_SESSION_PAIR_ID_MAX];
-    if (app_session_cycle_pair(application.session, next, sizeof(next)) != ESP_OK) {
-        return; /* 中继只下发了 0/1 个语言对：没什么可切的 */
+    /* 🔴 先在本地生效，再发事件。
+     * 2026-12-02 实机踩到：以前只发 set_pair、等中继 pair_ack 才改本地 pair_idx，
+     * 结果中继没连上时"点了等于没点"，屏上方向一个字都不变，用户以为界面坏了。
+     * 现在本地先切（胶囊立刻变），中继连上后 ack 回来只是纠正，不会打回原样。 */
+    if (application.session) {
+        const esp_err_t sel = app_session_select_pair(application.session, pair_id);
+        if (sel != ESP_OK) {
+            ESP_LOGW(TAG, "pair %s not in table (%s)", pair_id, esp_err_to_name(sel));
+        }
+    }
+    if (!application.link) {
+        return;
     }
     char json[64];
-    snprintf(json, sizeof(json), "{\"t\":\"set_pair\",\"pair\":\"%s\"}", next);
+    snprintf(json, sizeof(json), "{\"t\":\"set_pair\",\"pair\":\"%s\"}", pair_id);
     if (app_transport_send_event(application.link, json) == ESP_OK) {
-        ESP_LOGI(TAG, "pair -> %s", next);
-    }
-}
-
-static void touch_task(void *arg)
-{
-    esp_lcd_touch_handle_t tp = arg;
-    bool latched = false;
-    while (true) {
-        esp_lcd_touch_read_data(tp);
-        uint16_t x[1] = {0};
-        uint16_t y[1] = {0};
-        uint8_t count = 0;
-        const bool pressed =
-            esp_lcd_touch_get_coordinates(tp, x, y, NULL, &count, 1) && count > 0;
-        if (pressed) {
-            /* 只在按下的沿触发一次：按住不放不该连续切过好几个语言对 */
-            if (!latched && x[0] >= TOUCH_HIT_X_MIN && y[0] <= TOUCH_HIT_Y_MAX) {
-                cycle_language_pair();
-            }
-            latched = true;
-        } else {
-            latched = false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
+        ESP_LOGI(TAG, "pair -> %s", pair_id);
+    } else {
+        ESP_LOGW(TAG, "pair -> %s not sent (link down); local only", pair_id);
     }
 }
 
@@ -203,6 +188,9 @@ void app_main(void)
     esp_log_level_set("mosaico_interp", ESP_LOG_INFO);
     esp_log_level_set("app_audio", ESP_LOG_INFO);
     esp_log_level_set("app_transport", ESP_LOG_INFO);
+    /* UI 组件的告警必须放开：GSP 的 setter 失败是**静默**的（返回非 OK 而已），
+     * 上一版方向按钮一直不更新就是因为 set_text 每帧被拒而没人看得见。 */
+    esp_log_level_set("app_ui", ESP_LOG_WARN);
 
     /* 复位原因放最前面：panic=4 / 看门狗=5,6 / 欠压=8，一眼分清是代码还是供电。
      * panic 正文走 UART 不进日志环形缓冲，所以这行是 iris logs 里唯一的线索。 */
@@ -232,13 +220,8 @@ void app_main(void)
         ESP_LOGE(TAG, "Display unavailable (0x%x); Recovery RPC remains active", display_err);
         return;
     }
-    if (display.touch) {
-        /* 栈给到 3 KB：里面只调 send_event（不分配大缓冲），留余量防溢出。 */
-        if (xTaskCreate(touch_task, "ui_touch", 3072, display.touch, 2, NULL) != pdPASS) {
-            ESP_LOGW(TAG, "touch task unavailable; language stays on the relay default");
-        }
-    } else {
-        ESP_LOGW(TAG, "no touch panel; pair switching only from the relay side");
+    if (!display.touch) {
+        ESP_LOGW(TAG, "no touch panel; language switching only from the relay side");
     }
     ESP_ERROR_CHECK(iris_screen_mirror_init());
     ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));
@@ -303,6 +286,12 @@ void app_main(void)
     if (ui_err != ESP_OK) {
         ESP_LOGE(TAG, "UI controller unavailable (0x%x)", ui_err);
         return;
+    }
+    /* 抽屉里选完方向之后往回走的唯一一条路。注册失败不影响上屏，只记日志。 */
+    const esp_err_t pair_err = app_ui_set_pair_handler(application.panel,
+                                                       on_pair_selected, NULL);
+    if (pair_err != ESP_OK) {
+        ESP_LOGW(TAG, "pair handler not registered (0x%x)", pair_err);
     }
     /* Everything here lives until reboot: teardown requires quiescing GSP
      * before app_ui_destroy() and app_audio_destroy(), then closing the UI. */
