@@ -270,6 +270,11 @@ from langs import (  # noqa: E402
     parse_pair,
 )
 
+# 术语表（MT 阶段约束）。和 TERM_FIX 是两件事：
+#   TERM_FIX   改的是**原文**（ASR 同音字纠错），错了字幕也错，所以敢盲替；
+#   GLOSSARY   改的是**译文**（"这个术语必须这么译"），只在命中时注入提示词。
+from glossary import GLOSSARY  # noqa: E402
+
 
 
 # 领域提示词的口径（内容见 LANGS 里 zh/ja 的 prompt）。
@@ -589,13 +594,17 @@ class Translator:
                 "MOSAICO_MT_MODE=official 但没有找到 API key："
                 "设 MOSAICO_MT_KEY，或写进 relay/mt_secret.local / ~/.mosaico/mt_key")
 
-    def translate(self, text, src_lang, dst_lang):
+    def translate(self, text, src_lang, dst_lang, glossary_hint=""):
+        system = MT_SYSTEM.format(src=LANG_NAME.get(src_lang, src_lang),
+                                  dst=LANG_NAME.get(dst_lang, dst_lang))
+        # 术语约束拼在**尾部**：system 开头是行为约束（只输出译文、保持图号不变），
+        # 术语表属于"这一句的额外要求"，放最后位置最近、模型服从度最高。
+        if glossary_hint:
+            system += glossary_hint
         body = {
             "model": self.model,
             "messages": [
-                {"role": "system",
-                 "content": MT_SYSTEM.format(src=LANG_NAME.get(src_lang, src_lang),
-                                             dst=LANG_NAME.get(dst_lang, dst_lang))},
+                {"role": "system", "content": system},
                 {"role": "user", "content": text},
             ],
             "temperature": 0,
@@ -1003,11 +1012,22 @@ class Interpreter:
             self.last_lang = src_lang
         dst_lang = self.target_for(src_lang)
 
+        # 术语表的"同一件东西的另一种叫法"（车间口语 → 图纸口径）。放在这里而不是
+        # 上面 fix_terms 那行，是因为要先知道 src_lang 才能挑语言列。
+        # 改的是原文，所以字幕和译文都对——这也是它该在 MT 之前的原因。
+        src_text, alias_applied = GLOSSARY.canonical(src_text, src_lang)
+        if alias_applied:
+            print("glossary alias: " + ", ".join(f"{a}->{b}" for a, b in alias_applied),
+                  flush=True)
+
         if emit:
             emit("asr", {"text": src_text[:120], "ms": round(asr["ms"]),
                          "lang": src_lang, "switched": switched})
 
-        mt = self.mt.translate(src_text, src_lang, dst_lang)
+        # 只把**这一句命中的**术语拼进提示词；没命中就传空串，不额外增加延迟。
+        mt = self.mt.translate(src_text, src_lang, dst_lang,
+                               glossary_hint=GLOSSARY.mt_instruction(
+                                   src_text, src_lang, dst_lang))
         dst_text = mt["text"]
         if not dst_text:
             if emit:
