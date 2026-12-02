@@ -1,13 +1,15 @@
 {
   "schema": "mosaico-ideas/project-release/1",
   "project": {
-    "title": "随声译 · 中日粤英同传",
+    "title": "随身译 · 六语双向同传",
     "content_type": "software",
     "category_id": 30,
     "tags": [
       "语音翻译",
       "同声传译",
       "日语",
+      "韩语",
+      "法语",
       "粤语",
       "ESP32-S31",
       "车间现场"
@@ -22,15 +24,15 @@
     "presentations": {
       "zh-CN": {
         "mode": "generate",
-        "name": "随声译",
-        "description": "中日粤英实时互译，设备端双语字幕加语音播报。需配合局域网内的中继 PC。",
+        "name": "随身译",
+        "description": "中英日韩法西波六语双向实时互译，外加普粤/粤普两条单向。设备端出双语字幕并朗读译文，主界面一个按钮切换语言方向。需配合可访问的中继 PC（或云主机）。",
         "font": "components/app_ui/ui/fonts/NotoSansSC-Regular.subset.ttf",
         "icon": "assets/release/icon.png"
       },
       "en": {
         "mode": "generate",
         "name": "Pocket Interpreter",
-        "description": "Real-time ZH/JA/YUE/EN interpretation with bilingual subtitles and speech on the device. Needs a relay PC on the same LAN.",
+        "description": "Two-way real-time interpretation between Chinese and EN/JA/KO/FR/ES/PL, plus Mandarin-Cantonese in both directions. Bilingual subtitles and spoken translation on the device; one button switches the language pair. Needs a relay host (PC or cloud) it can reach.",
         "font": "components/app_ui/ui/fonts/NotoSansSC-Regular.subset.ttf",
         "icon": "assets/release/icon.png"
       }
