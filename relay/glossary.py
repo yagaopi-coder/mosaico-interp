@@ -141,6 +141,10 @@ class Glossary:
     def match(self, text: str, src: str, dst: str) -> list[tuple[str, str]]:
         """返回 [(源术语, 目标术语)]，按在句中出现的位置排序，最多 MAX_INJECT 条。
 
+        🔴 **别名只参与匹配，不改原文**（2026-12-02 老板定的口径）：
+        车间说「机加工」，规范词是「切削加工」，译文走 machining——但**字幕仍然是「机加工」**。
+        改写原文会让用户看到一句自己没说过的话，这是产品禁忌，不是技术取舍。
+
         只取两边都有值的行：有 zh/en 没有 ja 的行，在中→日方向会被跳过——
         宁可让模型自由发挥，也不要给它一个残缺的映射。
         """
@@ -152,21 +156,41 @@ class Glossary:
 
         found: list[tuple[int, str, str]] = []
         for row in rows:
-            s, d = row.get(src, ""), row.get(dst, "")
-            if not s or not d:
+            d = row.get(dst, "")
+            if not d:
                 continue
-            pos = text.find(s) if not _is_latin(s) else _first_pos(text, s)
-            if pos < 0:
-                continue
-            found.append((pos, s, d))
+            # 每一行最多出一条：规范词和它的口头说法同时出现时，取句中最靠前的那个
+            # 作为"锚点"（提示词里写用户实际说过的那个说法，模型最容易对上）。
+            anchor = None
+            for cand in _candidates(row, src):
+                pos = _first_pos(text, cand)
+                if pos >= 0 and (anchor is None or pos < anchor[0]):
+                    anchor = (pos, cand)
+            if anchor:
+                found.append((anchor[0], anchor[1], d))
 
         if not found:
             return []
+
+        # 🔴 去掉重叠的短词：命中「螺纹孔」时不要再注入「螺纹」，
+        # 命中 "interference fit" 时不要再注入 "fit" ——否则提示词会自相矛盾
+        # （"interference fit → 过盈配合" 和 "fit → 配合" 同时出现），
+        # 而且白占 MAX_INJECT 的配额。同位置时长词优先。
         found.sort(key=lambda x: (x[0], -len(x[1])))
-        picked = found[:MAX_INJECT]
+        kept: list[tuple[int, str, str]] = []
+        spans: list[tuple[int, int]] = []
+        for pos, s, d in found:
+            end = pos + len(s)
+            if any(not (end <= ks or pos >= ke) for ks, ke in spans):
+                continue
+            kept.append((pos, s, d))
+            spans.append((pos, end))
+
+        picked = kept[:MAX_INJECT]
         self.hits += 1
         self.matched += len(picked)
         return [(s, d) for _, s, d in picked]
+
 
     def mt_instruction(self, text: str, src: str, dst: str) -> str:
         """拼到 MT system 尾部的术语约束。没有命中就返回空串（调用方据此跳过）。"""
@@ -178,12 +202,13 @@ class Glossary:
         return ("\n\nGlossary — these terms MUST be translated exactly as given, "
                 "even if a different wording would read more naturally:\n" + lines)
 
-    # ------------------------------------------------------------ 别名纠正
+    # ------------------------------------------------------------ 别名
     def canonical(self, text: str, lang: str) -> tuple[str, list[tuple[str, str]]]:
-        """把该语言的别名/错写纠正成术语表里的规范写法。
+        """把口头说法改写成规范词。
 
-        这不是 ASR 同音字纠错（那是流水线的 TERM_FIX），而是"同一个东西的另一种叫法"
-        ——比如车间口语「盖板」和图纸上的「盖套」其实是一件东西，纠正后才能命中 MT 约束。
+        🔴 **流水线不调它**（2026-12-02）：改写原文会让字幕变成用户没说过的话。
+        别名现在由 ``match()`` 直接参与匹配，同样能约束译文，但不碰字幕。
+        保留这个方法是为了管理面/评测脚本需要"规范化后的原文"时用。
         """
         if not text:
             return text, []
@@ -196,11 +221,21 @@ class Glossary:
             good = row.get(lang, "")
             if not good:
                 continue
-            for alias in _aliases(row, lang):
+            for alias in sorted(_aliases(row, lang), key=len, reverse=True):
                 if alias and alias != good and alias in text:
                     text = text.replace(alias, good)
                     applied.append((alias, good))
         return text, applied
+
+
+def _candidates(row: dict, lang: str) -> list[str]:
+    """某个语言下这一行的所有写法：规范词 + 别名（规范词在前，同位置时优先用它）。"""
+    out: list[str] = []
+    good = row.get(lang, "")
+    if good:
+        out.append(good)
+    out.extend(x for x in _aliases(row, lang) if x and x != good)
+    return out
 
 
 def _aliases(row: dict, lang: str) -> list[str]:
@@ -217,9 +252,20 @@ def _aliases(row: dict, lang: str) -> list[str]:
 
 
 def _first_pos(text: str, term: str) -> int:
-    m = re.search(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])",
-                  text, re.IGNORECASE)
-    return m.start() if m else -1
+    """术语在文本里第一次出现的位置，没有返回 -1。
+
+    🔴 拉丁语系必须按词边界（否则 "cover" 命中 "discover"）；
+    **中文不能按边界**——中文术语常常紧贴数字，如「M6螺纹孔」「Ra3.2表面粗糙度」，
+    用了 ``(?<![A-Za-z0-9])`` 会因为前面是 '6'/'2' 而漏掉。所以按语言分开处理。
+    """
+    if not term:
+        return -1
+    if _is_latin(term):
+        m = re.search(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])",
+                      text, re.IGNORECASE)
+        return m.start() if m else -1
+    return text.find(term)
+
 
 
 # 进程级单例：流水线直接用 GLOSSARY，不用每次构造。

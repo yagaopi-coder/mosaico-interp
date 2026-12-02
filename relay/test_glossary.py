@@ -215,5 +215,70 @@ class TestPipelineIntegration(unittest.TestCase):
         self.assertEqual(body["messages"][0]["content"], expect)
 
 
+class TestColloquialAliases(unittest.TestCase):
+    """2026-12-02 老板定的口径：以通用机械术语为准，口头说法只当匹配锚点，不改字幕。"""
+
+    def setUp(self):
+        self.gl = G.Glossary(os.path.join(HERE, "glossary.json"))
+
+    def test_colloquial_hits_standard_term(self):
+        """「机加工」按「切削加工 → machining」约束，但原文不被改写。"""
+        pairs = self.gl.match("机加工要多少钱", "zh", "en")
+        self.assertEqual(dict(pairs).get("机加工"), "machining",
+                         "口头说法要挂在规范词的译文上，锚点用用户实际说的那个说法")
+
+    def test_formal_term_also_hits(self):
+        pairs = dict(self.gl.match("切削加工的精度", "zh", "en"))
+        self.assertEqual(pairs.get("切削加工"), "machining")
+
+    def test_one_pair_per_row(self):
+        """规范词和口头说法同时出现，只出一条，别把 8 条配额浪费在同一行上。"""
+        pairs = self.gl.match("机加工和切削加工是一回事", "zh", "en")
+        self.assertEqual(sum(1 for _, d in pairs if d == "machining"), 1)
+
+    def test_roughness_alias(self):
+        pairs = dict(self.gl.match("这块板的光洁度不够", "zh", "en"))
+        self.assertEqual(pairs.get("光洁度"), "surface roughness")
+
+    def test_fit_aliases(self):
+        pairs = dict(self.gl.match("这里要紧配", "zh", "en"))
+        self.assertEqual(pairs.get("紧配"), "interference fit")
+
+    def test_chinese_term_touching_digits(self):
+        """M6螺纹孔：中文术语紧贴数字也必须命中（中文不能按词边界匹配）。"""
+        pairs = dict(self.gl.match("攻 M6螺纹孔四个", "zh", "en"))
+        self.assertEqual(pairs.get("螺纹孔"), "threaded hole")
+
+    def test_no_substring_false_positive(self):
+        """别名「刀」已删除，不能因为句中出现「刀片」就注入 cutting tool。"""
+        pairs = dict(self.gl.match("买刀片", "zh", "en"))
+        self.assertEqual(pairs.get("刀片"), "insert")
+        self.assertNotIn("刀", pairs)
+
+    def test_adjacent_overlap_keeps_earlier(self):
+        """「换刀片」同时命中「换刀」和「刀片」，两者重叠——只留靠前的那个。
+
+        这不是完美解：中文没有词边界，"换刀片"更贴切的术语其实是「刀片」。
+        但注入「换刀 → tool change」也不会把意思带错（换刀片本来就是换刀），
+        而多加一条正则词分割不值得。**别再"优化"这个规则**，收益小于风险。
+        """
+        pairs = self.gl.match("换刀片", "zh", "en")
+        self.assertEqual(len(pairs), 1)
+        self.assertIn(pairs[0][0], ("换刀", "刀片"))
+
+    def test_overlapping_shorter_term_dropped(self):
+        """命中「螺纹孔」就不要再注入「螺纹」——重叠会自相矛盾且白占配额。"""
+        pairs = self.gl.match("M6螺纹孔攻丝", "zh", "en")
+        self.assertEqual(dict(pairs).get("螺纹孔"), "threaded hole")
+        self.assertNotIn("螺纹", dict(pairs))
+
+    def test_overlapping_latin_dropped(self):
+        """interference fit 命中时，不要再注入 fit。"""
+        pairs = self.gl.match("check the interference fit", "en", "zh")
+        got = dict(pairs)
+        self.assertEqual(got.get("interference fit"), "过盈配合")
+        self.assertNotIn("fit", got)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
